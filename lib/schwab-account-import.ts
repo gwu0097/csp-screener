@@ -29,6 +29,7 @@ import { runBulkCreate, type TradeInput, type StockTradeInput } from "@/lib/bulk
 import { partitionByRecordedExternalId } from "@/lib/fill-dedup";
 import { autoExpirePosition, recordAssignment } from "@/lib/expire-positions";
 import { reduceStockLotForCallAssignment, createStockFromAssignment } from "@/lib/positions";
+import { splitPositionContracts } from "@/lib/position-split";
 
 // Account -> broker mapping. Exactly two accounts exist under this
 // connection; a hardcoded table is the right size for that, not a
@@ -424,36 +425,72 @@ async function pollOneAccount(
         continue;
       }
 
+      // Market (Eastern) date of the event. Schwab posts assignments and
+      // expirations overnight (~06:40 UTC); Eastern keeps that on the
+      // right day.
+      const eventDateEt = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/New_York",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date(txn.time));
+
       // Remaining contracts per row (opened − closed fills), then take
-      // whole rows oldest-first until Schwab's quantity is covered.
+      // rows oldest-first until Schwab's quantity is covered.
       // recordAssignment / autoExpirePosition close a row's entire
-      // remainder, so a quantity that would split a row (or exceeds
-      // every row combined) is refused for manual review rather than
-      // over- or under-applied.
+      // remainder, so when the last row needed holds MORE than the event
+      // covers (a partial early assignment: NOW $122P 11/13 was assigned
+      // 2 of 12 on 11-07, then 10 on 11-10), the event's share of that
+      // row is split into its own row first (lib/position-split.ts). A
+      // quantity larger than every row combined is still refused for
+      // manual review rather than over-applied.
       const eventContracts = Math.abs(leg.amount ?? 0);
       const fillsRes = await sb
         .from("fills")
         .select("position_id,fill_type,contracts")
         .in("position_id", candidates.map((c) => c.id))
         .eq("user_id", adminUserId);
+      if (fillsRes.error) {
+        // Unknown remainders: leave the row unprocessed for the next run.
+        errors.push(`activity ${txn.activityId}: fills read failed: ${fillsRes.error.message}`);
+        continue;
+      }
       const remainingById = new Map<string, number>();
       for (const f of (fillsRes.data ?? []) as Array<{ position_id: string; fill_type: string; contracts: number }>) {
         const sign = f.fill_type === "open" ? 1 : f.fill_type === "close" ? -1 : 0;
         remainingById.set(f.position_id, (remainingById.get(f.position_id) ?? 0) + sign * Number(f.contracts));
       }
+      const totalOpen = candidates.reduce((s, c) => s + Math.max(0, remainingById.get(c.id) ?? 0), 0);
+      if (eventContracts > 0 && totalOpen < eventContracts) {
+        const detail = `${symbol} $${strike}${optionType === "call" ? "C" : "P"} ${expiry}: Schwab reports ${eventContracts} contract(s), open rows hold only ${totalOpen} — review manually`;
+        await markProcessed(sb, row.id, "error_quantity_mismatch", detail);
+        errors.push(`activity ${txn.activityId}: ${detail}`);
+        continue;
+      }
       const targets: Array<{ id: string; avg_premium_sold: number | null; remaining: number }> = [];
       let covered = 0;
+      let splitError: string | null = null;
       for (const c of candidates) {
         if (eventContracts > 0 && covered >= eventContracts) break;
         const remaining = Math.max(0, remainingById.get(c.id) ?? 0);
         if (remaining === 0) continue;
+        const need = eventContracts - covered;
+        if (eventContracts > 0 && remaining > need) {
+          const split = await splitPositionContracts(sb, adminUserId, c.id, need, eventDateEt);
+          if (!split.ok) {
+            splitError = `${symbol} $${strike}${optionType === "call" ? "C" : "P"} ${expiry}: couldn't split ${need} of ${remaining} contract(s) off ${c.id}: ${split.reason}`;
+            break;
+          }
+          targets.push({ id: split.newPositionId, avg_premium_sold: split.newAvgPremium, remaining: need });
+          covered += need;
+          break;
+        }
         targets.push({ ...c, remaining });
         covered += remaining;
       }
-      if (eventContracts > 0 && covered !== eventContracts) {
-        const detail = `${symbol} $${strike}${optionType === "call" ? "C" : "P"} ${expiry}: Schwab reports ${eventContracts} contract(s), open rows hold ${targets.map((t) => t.remaining).join("+") || "0"} — can't apply whole rows exactly; review manually`;
-        await markProcessed(sb, row.id, "error_quantity_mismatch", detail);
-        errors.push(`activity ${txn.activityId}: ${detail}`);
+      if (splitError) {
+        await markProcessed(sb, row.id, "error_split_failed", splitError);
+        errors.push(`activity ${txn.activityId}: ${splitError}`);
         continue;
       }
       const targetIds = targets.map((t) => t.id).join(", ");
@@ -475,14 +512,6 @@ async function pollOneAccount(
       }
 
       if (desc.includes("Assignment")) {
-        // Market (Eastern) date of the event. Schwab posts assignments
-        // overnight (~06:40 UTC); Eastern keeps that on the right day.
-        const eventDateEt = new Intl.DateTimeFormat("en-CA", {
-          timeZone: "America/New_York",
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-        }).format(new Date(txn.time));
         // Assignment always transacts at the strike — confirmed live
         // against real data (the paired stock leg's price equals the
         // option's strike exactly), so there's no separate "market
