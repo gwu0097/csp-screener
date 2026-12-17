@@ -11,59 +11,18 @@ import { recordPositionOutcome } from "@/lib/post-earnings";
 import { fetchChainSafe, pickPutContract } from "@/lib/snapshots";
 import { realizedPnl, safetyNumerator, type Fill } from "@/lib/positions";
 
-export type ExpiryClassification = "auto_expire" | "verify_assignment" | "pending";
+import {
+  classifyFromSnapshot,
+  closeOnDate,
+  expiryPriceSource,
+  type ExpiryClassification,
+} from "@/lib/expiry-classify";
+import { getHistoricalPrices } from "@/lib/yahoo";
 
-// Pure classifier — inputs only, no DB. Exposed so tests can hit the
-// rule logic in isolation and so classifyExpiredPosition stays a thin
-// wrapper over a snapshot fetch.
-//
-// pctFromStrike here is safety-signed via safetyNumerator(): positive
-// = OTM/safe, negative = ITM, for either put or call — NOT the raw
-// (stock-strike)/strike fraction, which is only correct for puts. The
-// optionType param defaults to 'put' so existing callers (tests,
-// probes) that don't pass it keep their historical behavior.
-//
-// Rule cascade (first match wins):
-//   1. pctFromStrike > 0.05                           → auto_expire
-//      >5% OTM at expiry — certainly worthless, so we don't need an
-//      option_price to confirm. This catches deep-OTM strikes that
-//      drop out of the chain entirely (option_price is null in the
-//      snapshot).
-//   2. pctFromStrike > 0.02 AND optionPrice < $0.15   → auto_expire
-//      Moderately OTM with a confirmed near-zero option price.
-//      $0.15 (not $0.05) tolerates intraday snapshots that haven't
-//      decayed all the way to zero by close.
-//   3. pctFromStrike < 0.02                           → verify_assignment
-//      Within 2% of strike — assignment is plausible, user must confirm.
-//   4. else                                           → pending
-//      Ambiguous (e.g. 2-5% OTM with no option_price): we don't auto-
-//      close, but flag for review.
-export function classifyFromSnapshot(
-  strike: number,
-  snapshot: { stock_price: number | null; option_price: number | null } | null,
-  optionType: "put" | "call" = "put",
-): {
-  classification: ExpiryClassification;
-  pctFromStrike: number | null;
-} {
-  if (!snapshot) return { classification: "pending", pctFromStrike: null };
-  const stockPrice = snapshot.stock_price;
-  const optionPrice = snapshot.option_price;
-  if (stockPrice === null || !Number.isFinite(stockPrice) || strike <= 0) {
-    return { classification: "pending", pctFromStrike: null };
-  }
-  const pctFromStrike = safetyNumerator(stockPrice, strike, optionType) / strike;
-  if (pctFromStrike > 0.05) {
-    return { classification: "auto_expire", pctFromStrike };
-  }
-  if (pctFromStrike > 0.02 && optionPrice !== null && optionPrice < 0.15) {
-    return { classification: "auto_expire", pctFromStrike };
-  }
-  if (pctFromStrike < 0.02) {
-    return { classification: "verify_assignment", pctFromStrike };
-  }
-  return { classification: "pending", pctFromStrike };
-}
+// The pure classifier (rule cascade documented there) lives in
+// lib/expiry-classify.ts so it can be unit-tested; re-exported here so
+// existing callers keep importing it from this module.
+export { classifyFromSnapshot, type ExpiryClassification };
 
 export function isWeekendUTC(d: Date): boolean {
   const day = d.getUTCDay();
@@ -184,6 +143,39 @@ export async function fetchFreshExpirySnapshot(
   const contract = pickPutContract(chain, strike, expiry, optionType);
   const option_price = contract?.mark ?? null;
   return { stock_price, option_price };
+}
+
+// The underlying's close ON the expiry date (Yahoo daily bars — the same
+// source lib/yahoo.ts's getHistoricalEarningsMovements uses), or null
+// when that bar can't be fetched. Callers treat null as unknown — never
+// substitute the live price for a past expiry (see expiryPriceSource).
+export async function fetchExpiryClose(symbol: string, expiry: string): Promise<number | null> {
+  const day = new Date(`${expiry}T00:00:00Z`).getTime();
+  if (!Number.isFinite(day)) return null;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  // A few days either side so the bar is inside the window whatever
+  // timestamp convention the endpoint uses; closeOnDate picks the exact day.
+  const bars = await getHistoricalPrices(symbol, new Date(day - 3 * DAY_MS), new Date(day + 3 * DAY_MS));
+  return closeOnDate(bars, expiry);
+}
+
+// Snapshot an expired position is classified from: the expiry-date
+// close for a past expiry (option_price null — the contract no longer
+// trades; the classifier's >5% OTM rule decides from the close alone and
+// anything nearer the strike stays verify/pending), the live chain for
+// an expiry of today.
+export async function fetchExpirySnapshot(
+  symbol: string,
+  strike: number,
+  expiry: string,
+  optionType: "put" | "call",
+  todayEt: string,
+): Promise<{ stock_price: number | null; option_price: number | null; source: "expiry_close" | "live" }> {
+  if (expiryPriceSource(expiry, todayEt) === "expiry_close") {
+    return { stock_price: await fetchExpiryClose(symbol, expiry), option_price: null, source: "expiry_close" };
+  }
+  const fresh = await fetchFreshExpirySnapshot(symbol, strike, expiry, optionType);
+  return { ...fresh, source: "live" };
 }
 
 // Returns every position still flagged open whose expiry has either:
@@ -663,8 +655,12 @@ export async function runAutoExpire(userId: string): Promise<AutoExpireReport> {
     }
   }
 
-  // Parallelize the per-position chain fetch — each is ~1-3s, 5 in
-  // serial would chew most of the 60s route budget.
+  // Parallelize the per-position price fetch — each is ~1-3s, 5 in
+  // serial would chew most of the 60s route budget. A past expiry is
+  // judged by its expiry-date close, never today's price (see
+  // expiryPriceSource); an unfetchable close leaves stock_price null,
+  // which the classifier reports as pending.
+  const todayEt = todayEasternIso();
   const freshByPosition = new Map<
     string,
     { stock_price: number | null; option_price: number | null }
@@ -673,11 +669,12 @@ export async function runAutoExpire(userId: string): Promise<AutoExpireReport> {
     positions.map(async (p) => {
       try {
         const posOptionType: "put" | "call" = p.option_type === "call" ? "call" : "put";
-        const fresh = await fetchFreshExpirySnapshot(
+        const fresh = await fetchExpirySnapshot(
           p.symbol,
           Number(p.strike),
           p.expiry,
           posOptionType,
+          todayEt,
         );
         const pct =
           fresh.stock_price !== null && Number(p.strike) > 0
@@ -689,6 +686,7 @@ export async function runAutoExpire(userId: string): Promise<AutoExpireReport> {
             strike: Number(p.strike),
             stockPrice: fresh.stock_price,
             optionPrice: fresh.option_price,
+            source: fresh.source,
             pctFromStrike: pct !== null ? `${pct.toFixed(2)}%` : null,
           })}`,
         );
