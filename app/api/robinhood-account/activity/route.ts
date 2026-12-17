@@ -18,15 +18,16 @@ export const revalidate = 0;
 // permanent; the importer never revisits processed=true rows.
 const LOOKBACK_DAYS = 30;
 
-// No administrative-noise outcomes to filter beyond duplicates (unlike
-// Schwab's dividends/fees/transfers) — only options fills ever land in
-// this table at all. skipped_duplicate is excluded from needs_review:
+// Option fills and (since the equity import) equity executions land in
+// this table. skipped_duplicate is excluded from needs_review:
 // the importer always attaches Robinhood's own execution_id (see
 // fills.external_id), so a skipped_duplicate here is an exact id match
 // against a fill already correctly on the position — not a
 // probabilistic guess, nothing to review or dismiss.
 const APPLIED_OUTCOMES = new Set(["submitted"]);
-const NOISE_OUTCOMES = new Set(["skipped_duplicate"]);
+// Equity buys and sales of symbols the app doesn't trade (long-term
+// holdings) are landed only for the record — nothing to review.
+const NOISE_OUTCOMES = new Set(["skipped_duplicate", "skipped_equity_buy", "skipped_untracked_equity"]);
 
 type ActivityRow = {
   id: string;

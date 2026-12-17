@@ -11,21 +11,32 @@
 // submits a rolling lookback and idempotency comes entirely from
 // execution_id's uniqueness.
 //
-// Scope, deliberately narrow (v1):
-//   - Options only. Equity fills (get_equity_orders) are out of scope —
-//     a clean phase 2.
-//   - Fills only — opens, closes, and rolls. Robinhood's order API has
-//     no equivalent of Schwab's RECEIVE_AND_DELIVER feed, so expirations
-//     and assignments are NOT detected here. That's a defined phase 1b
-//     (diff get_option_positions against open robinhood positions, or
-//     mine get_pnl_trade_history) routed through the same
-//     autoExpirePosition/recordAssignment writers Schwab already uses.
+// Scope (one courier POST, processed in this order):
+//   1. Option fills — opens, closes, and rolls, from get_option_orders.
+//   2. Assignments and expirations. Robinhood's order API has no
+//      equivalent of Schwab's RECEIVE_AND_DELIVER feed, so they are
+//      inferred: the courier also sends the account's open option
+//      positions (get_option_positions), and a short put the app still
+//      holds but Robinhood no longer does was assigned or expired
+//      (lib/robinhood-reconcile.ts decides, lib/robinhood-reconcile-
+//      apply.ts records it through the same autoExpirePosition /
+//      recordAssignment writers Schwab uses). Runs after (1) so a close
+//      imported this run isn't mistaken for a drop; skipped entirely
+//      when the positions section is missing or fails validation.
+//   3. Equity SELLS of assigned shares (get_equity_orders, filled), as
+//      stock sales — lib/robinhood-equity-import.ts. After (2) so a
+//      same-day sale finds the lot an assignment just created. Buys and
+//      sales of symbols the app doesn't trade are landed and skipped.
+//   Calls are never reconciled; covered calls keep their own bucket.
 //   - Never filter on order `state` — a cancelled GFD order can still
 //     carry a real partial fill (confirmed live: a 7-contract TJX order
 //     landed in `state: cancelled` with 1 real execution). Presence of
 //     `legs[].executions[]` is the only signal that matters.
 import { createServerClient } from "@/lib/supabase";
 import { runBulkCreate, type TradeInput } from "@/lib/bulk-create-trades";
+import { splitCourierEnvelope } from "@/lib/robinhood-courier-payload";
+import { reconcileRobinhoodPositions } from "@/lib/robinhood-reconcile-apply";
+import { importRobinhoodEquity, isEquityRow } from "@/lib/robinhood-equity-import";
 
 // v1 targets exactly one account — the individual margin options
 // account the user's screenshots come from. No hardcoded default
@@ -230,6 +241,13 @@ export type RobinhoodPollReport = {
   executionsLanded: number;
   tradesSubmitted: number;
   skipped: number;
+  /** null when the courier sent no positions section (reconcile didn't run). */
+  reconcile: { expired: number; assigned: number } | null;
+  /** null when the courier sent no equity section. */
+  equity: { seen: number; landed: number; salesSubmitted: number; skipped: number; waiting: number } | null;
+  /** Things left for the user (unknown expiry close, pin risk, capped,
+   * waiting for a lot) — not failures, so they don't flip `ok`. */
+  warnings: string[];
   errors: string[];
   ok: boolean;
 };
@@ -247,7 +265,12 @@ export async function ingestAndProcessRobinhoodOrders(
   const errors: string[] = [];
 
   const parsed = typeof rawBody === "string" ? parseCourierBody(rawBody) : rawBody;
-  const orders = extractOrders(parsed);
+  const envelope = splitCourierEnvelope(parsed);
+  const hasSections = envelope.positions !== null || envelope.equity !== null;
+  if (hasSections && !Array.isArray(envelope.orders)) {
+    errors.push("courier envelope has no orders array — option fills not imported this run");
+  }
+  const orders = extractOrders(envelope.orders);
   const fills = flattenOrders(orders);
 
   const report: RobinhoodPollReport = {
@@ -258,6 +281,9 @@ export async function ingestAndProcessRobinhoodOrders(
     executionsLanded: 0,
     tradesSubmitted: 0,
     skipped: 0,
+    reconcile: null,
+    equity: null,
+    warnings: [],
     errors,
     ok: true,
   };
@@ -265,6 +291,7 @@ export async function ingestAndProcessRobinhoodOrders(
   // Land every execution (full audit trail) — insert-only, unique on
   // execution_id, so a re-poll of an overlapping rolling lookback is a
   // no-op here regardless of what happens downstream.
+  let landFailures = 0;
   for (const fill of fills) {
     const ins = await sb
       .from("robinhood_account_transactions")
@@ -290,6 +317,7 @@ export async function ingestAndProcessRobinhoodOrders(
     if (ins.error) {
       if (!ins.error.message.includes("duplicate key")) {
         errors.push(`land ${fill.executionId} failed: ${ins.error.message}`);
+        landFailures += 1;
       }
       continue;
     }
@@ -304,7 +332,9 @@ export async function ingestAndProcessRobinhoodOrders(
     .select("id,execution_id,symbol,strike,expiry,option_type,side,position_effect,contracts,price,execution_timestamp")
     .eq("broker", "robinhood")
     .eq("processed", false);
-  const unprocessed = (unprocessedRes.data ?? []) as Array<{
+  // Equity executions share the table (lib/robinhood-equity-import.ts
+  // processes them); only option rows go through this path.
+  const unprocessed = ((unprocessedRes.data ?? []) as Array<{
     id: string;
     execution_id: string;
     symbol: string;
@@ -316,7 +346,7 @@ export async function ingestAndProcessRobinhoodOrders(
     contracts: number;
     price: number;
     execution_timestamp: string | null;
-  }>;
+  }>).filter((r) => !isEquityRow(r));
 
   // Carries each synthesized TradeInput together with the landed row
   // it came from — see lib/schwab-account-import.ts's identical
@@ -448,6 +478,39 @@ export async function ingestAndProcessRobinhoodOrders(
       const closes = pending.filter((p) => p.input.action !== "open");
       await Promise.all(opens.map(retryOne));
       await Promise.all(closes.map(retryOne));
+    }
+  }
+
+  // (2) Assignments / expirations. Fail closed: no positions section,
+  // a rejected one, or an option execution this run couldn't land (its
+  // close would be missing) means no reconcile.
+  if (envelope.positions === null) {
+    if (hasSections) report.warnings.push("reconcile skipped: courier sent no option_positions section");
+  } else if (!envelope.positions.ok) {
+    errors.push(`option_positions rejected — reconcile skipped: ${envelope.positions.error}`);
+  } else if (envelope.ordersComplete !== true) {
+    errors.push("orders_count missing or doesn't match the orders sent — reconcile skipped (a dropped close would read as an assignment)");
+  } else if (landFailures > 0) {
+    report.warnings.push(`reconcile skipped: ${landFailures} option execution(s) failed to land this run`);
+  } else {
+    const rec = await reconcileRobinhoodPositions(adminUserId, envelope.positions.rows, orders, {
+      lookbackSince: opts.lookbackSince,
+      runRowId: opts.runRowId,
+    });
+    report.reconcile = { expired: rec.expired, assigned: rec.assigned };
+    report.warnings.push(...rec.warnings);
+    errors.push(...rec.errors);
+  }
+
+  // (3) Equity sells, after reconcile so a same-day sale finds its lot.
+  if (envelope.equity !== null) {
+    if (!envelope.equity.ok) {
+      errors.push(`equity_orders rejected — equity sales skipped: ${envelope.equity.error}`);
+    } else {
+      const eq = await importRobinhoodEquity(adminUserId, accountNumber, envelope.equity.rows);
+      report.equity = { seen: eq.seen, landed: eq.landed, salesSubmitted: eq.salesSubmitted, skipped: eq.skipped, waiting: eq.waiting };
+      report.warnings.push(...eq.warnings);
+      errors.push(...eq.errors);
     }
   }
 

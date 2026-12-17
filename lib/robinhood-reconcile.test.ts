@@ -1,0 +1,165 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  allocateDrop,
+  capActions,
+  contractKey,
+  decideDrop,
+  findDrops,
+  needsExpiryClose,
+  orderCoverageOk,
+  implausibleEmptySnapshot,
+  type AppShortLeg,
+  type BrokerShortPosition,
+  type Drop,
+} from "./robinhood-reconcile.ts";
+
+const TODAY = "2026-12-17";
+let seq = 0;
+const leg = (symbol: string, strike: number, expiry: string, remaining: number, optionType: "put" | "call" = "put"): AppShortLeg => ({
+  positionId: `p${++seq}`,
+  symbol,
+  strike,
+  expiry,
+  optionType,
+  remaining,
+  createdAt: `2026-11-${String(10 + seq).padStart(2, "0")}T00:00:00Z`,
+});
+const pos = (symbol: string, strike: number, expiry: string, quantity: number, extra: Partial<BrokerShortPosition> = {}): BrokerShortPosition => ({
+  symbol,
+  optionType: "put",
+  strike,
+  expiry,
+  side: "short",
+  quantity,
+  pendingAssignment: 0,
+  pendingExpiration: 0,
+  pendingExercise: 0,
+  ...extra,
+});
+const none = new Map<string, string>();
+
+test("NOW $122P 12/18 x12 (real 2026-12-17): broker 0, before expiry → early assignment of 12 dated today", () => {
+  const l = leg("NOW", 122, "2026-12-18", 12);
+  const { drops } = findDrops([l], [], none);
+  assert.equal(drops.length, 1);
+  assert.equal(drops[0].contracts, 12);
+  assert.equal(needsExpiryClose(drops[0], TODAY), false);
+  assert.deepEqual(decideDrop(drops[0], null, TODAY), { action: "assign", date: TODAY, price: 122, early: true });
+  assert.deepEqual(allocateDrop(drops[0].rows, 12), [{ positionId: l.positionId, contracts: 12, split: false }]);
+});
+
+test("NOW $125P 2/19 x6 with broker 6, ORCL $74P 12/18 x10 with broker 10 → no action", () => {
+  const { drops, notes } = findDrops(
+    [leg("NOW", 125, "2027-02-19", 6), leg("ORCL", 74, "2026-12-18", 10)],
+    [pos("NOW", 125, "2027-02-19", 6), pos("ORCL", 74, "2026-12-18", 10)],
+    none,
+  );
+  assert.deepEqual(drops, []);
+  assert.deepEqual(notes, []);
+});
+
+test("partial: app 12, broker 6 → assign 6 split off the row", () => {
+  const l = leg("NOW", 124, "2027-01-15", 12);
+  const { drops } = findDrops([l], [pos("NOW", 124, "2027-01-15", 6)], none);
+  assert.equal(drops[0].contracts, 6);
+  assert.equal(decideDrop(drops[0], null, TODAY).action, "assign");
+  assert.deepEqual(allocateDrop(drops[0].rows, 6), [{ positionId: l.positionId, contracts: 6, split: true }]);
+});
+
+test("HIMS $17P 11/13 x30 (real): past expiry, 11/13 close $19.73 → expired worthless on the expiry date", () => {
+  const { drops } = findDrops([leg("HIMS", 17, "2026-11-13", 30)], [], none);
+  assert.equal(needsExpiryClose(drops[0], TODAY), true);
+  assert.deepEqual(decideDrop(drops[0], 19.73, TODAY), { action: "expire", date: "2026-11-13", close: 19.73 });
+});
+
+test("past expiry ITM → assigned dated the expiry; unknown close or pin band → leave and warn", () => {
+  const { drops } = findDrops([leg("HIMS", 17, "2026-11-13", 30)], [], none);
+  assert.deepEqual(decideDrop(drops[0], 15.5, TODAY), { action: "assign", date: "2026-11-13", price: 15.5, early: false });
+  const unknown = decideDrop(drops[0], null, TODAY);
+  assert.equal(unknown.action, "none");
+  assert.equal(unknown.action === "none" && unknown.level, "warn");
+  const pin = decideDrop(drops[0], 17.05, TODAY);
+  assert.equal(pin.action, "none");
+});
+
+test("expiry today → wait for tomorrow's run", () => {
+  const { drops } = findDrops([leg("TJX", 150, TODAY, 2)], [], none);
+  const d = decideDrop(drops[0], null, TODAY);
+  assert.equal(d.action, "none");
+  assert.equal(d.action === "none" && d.level, "info");
+});
+
+test("calls are never reconciled, nor long-side broker rows counted as cover", () => {
+  const { drops } = findDrops([leg("NVDA", 200, "2027-01-15", 3, "call")], [], none);
+  assert.deepEqual(drops, []);
+  // A broker LONG position at the same contract doesn't count as the short still being open.
+  const r = findDrops([leg("NVDA", 180, "2027-01-15", 3)], [pos("NVDA", 180, "2027-01-15", 3, { side: "long" })], none);
+  assert.equal(r.drops[0].contracts, 3);
+});
+
+test("broker pending_assignment / pending_expiration → skip with an info note", () => {
+  const { drops, notes } = findDrops([leg("NOW", 122, "2026-12-18", 12)], [pos("NOW", 122, "2026-12-18", 0, { pendingAssignment: 12 })], none);
+  assert.deepEqual(drops, []);
+  assert.equal(notes[0].level, "info");
+  const e = findDrops([leg("NOW", 122, "2026-12-18", 12)], [pos("NOW", 122, "2026-12-18", 12, { pendingExpiration: 12 })], none);
+  assert.deepEqual(e.drops, []);
+});
+
+test("blocked contract (unimported fill or working order) → warn, no drop", () => {
+  const l = leg("NOW", 122, "2026-12-18", 12);
+  const { drops, notes } = findDrops([l], [], new Map([[contractKey(l), "an option fill for it failed to import"]]));
+  assert.deepEqual(drops, []);
+  assert.equal(notes[0].level, "warn");
+});
+
+test("several app rows for one contract: oldest first, last one split", () => {
+  const a = leg("CELH", 40, "2027-01-15", 1);
+  const b = leg("CELH", 40, "2027-01-15", 4);
+  const { drops } = findDrops([b, a], [pos("CELH", 40, "2027-01-15", 2)], none);
+  assert.equal(drops[0].contracts, 3);
+  assert.deepEqual(allocateDrop(drops[0].rows, 3), [
+    { positionId: a.positionId, contracts: 1, split: false },
+    { positionId: b.positionId, contracts: 2, split: true },
+  ]);
+});
+
+test("allocateDrop refuses impossible counts", () => {
+  assert.equal(allocateDrop([{ positionId: "x", remaining: 2 }], 3), null);
+  assert.equal(allocateDrop([{ positionId: "x", remaining: 2 }], 0), null);
+  assert.equal(allocateDrop([{ positionId: "x", remaining: 2 }], 1.5), null);
+});
+
+test("broker holds more than the app → no action", () => {
+  const { drops } = findDrops([leg("NOW", 125, "2027-02-19", 6)], [pos("NOW", 125, "2027-02-19", 13)], none);
+  assert.deepEqual(drops, []);
+});
+
+test("capActions keeps the first N actionable and defers the rest with a warning", () => {
+  const mk = (i: number): { drop: Drop; decision: ReturnType<typeof decideDrop> } => ({
+    drop: { key: `K${i}`, symbol: "X", strike: 1, expiry: "2027-01-15", optionType: "put", appRemaining: 1, brokerQuantity: 0, contracts: 1, rows: [] },
+    decision: i === 0 ? { action: "none", level: "info", reason: "" } : { action: "assign", date: TODAY, price: 1, early: true },
+  });
+  const { act, deferred } = capActions([0, 1, 2, 3].map(mk), 2);
+  assert.deepEqual(act.map((a) => a.drop.key), ["K1", "K2"]);
+  assert.deepEqual(deferred.map((d) => d.key), ["K3"]);
+});
+
+test("orderCoverageOk: a previous clean run inside this run's lookback is required", () => {
+  assert.equal(orderCoverageOk("2026-12-17T14:00:00Z", "2026-12-10T16:00:00Z"), true);
+  // Courier was down longer than the lookback: a close may never have been imported.
+  assert.equal(orderCoverageOk("2026-12-09T14:00:00Z", "2026-12-10T16:00:00Z"), false);
+  assert.equal(orderCoverageOk(null, "2026-12-10T16:00:00Z"), false);
+  assert.equal(orderCoverageOk("2026-12-17T14:00:00Z", undefined), false);
+  assert.equal(orderCoverageOk("garbage", "2026-12-10T16:00:00Z"), false);
+});
+
+test("implausibleEmptySnapshot: no broker shorts while the app holds 2+ unexpired puts → refuse", () => {
+  const legs = [leg("NOW", 122, "2026-12-18", 12), leg("ORCL", 74, "2026-12-18", 10)];
+  assert.equal(implausibleEmptySnapshot(legs, [], TODAY), true);
+  assert.equal(implausibleEmptySnapshot(legs, [pos("ORCL", 74, "2026-12-18", 10)], TODAY), false);
+  // One unexpired put going to zero is the NOW early-assignment case — allowed.
+  assert.equal(implausibleEmptySnapshot([leg("NOW", 122, "2026-12-18", 12)], [], TODAY), false);
+  // Expired legs don't count: they are expected to be gone.
+  assert.equal(implausibleEmptySnapshot([leg("HIMS", 17, "2026-11-13", 30), leg("X", 5, "2026-11-20", 1)], [], TODAY), false);
+});
