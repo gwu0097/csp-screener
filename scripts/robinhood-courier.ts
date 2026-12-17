@@ -9,7 +9,12 @@
 //     the position rows don't carry them — the server infers
 //     assignments/expirations from contracts that disappeared;
 //   - equity_orders: get_equity_orders(state=filled), one row per
-//     execution — sales of assigned shares.
+//     execution — sales of assigned shares;
+//   - equity_positions: get_equity_positions — the share evidence an
+//     assignment needs before the server records it (a vanished option
+//     alone can't tell an assignment from a close placed before the
+//     order window).
+// Every list call follows next-page cursors.
 // The two new sections use the earnings courier's compact projection +
 // count pattern (lib/robinhood-courier-payload.ts validates them here and
 // again on the server): an LLM transcription can truncate, so each array
@@ -101,13 +106,14 @@ const BUDGET_WARNING_RATIO = 0.8;
 // migrations/2026-08-21-robinhood-account-transactions.sql.
 const LOOKBACK_DAYS = 7;
 
-// All four are read-only. Passed as one comma-separated --allowedTools
+// All five are read-only. Passed as one comma-separated --allowedTools
 // value (the CLI accepts a comma- or space-separated list).
 const ALLOWED_TOOLS = [
   "mcp__robinhood__get_option_positions",
   "mcp__robinhood__get_option_instruments",
   "mcp__robinhood__get_option_orders",
   "mcp__robinhood__get_equity_orders",
+  "mcp__robinhood__get_equity_positions",
 ].join(",");
 
 // Field names follow the MCP tool descriptions; get_option_positions'
@@ -124,13 +130,17 @@ function buildPrompt(accountNumber: string, lookbackSince: string): string {
     `(2) If those positions don't include each contract's strike price and expiration date, call`,
     `get_option_instruments with ids set to the comma-separated option ids of all the positions; for any`,
     `id not returned, call it again for those ids with state="expired".`,
-    `(3) get_option_orders with account_number="${accountNumber}" and created_at_gte="${lookbackSince}".`,
+    `(3) get_option_orders with account_number="${accountNumber}" and created_at_gte="${lookbackSince}",`,
+    `following next-page cursors until there are none, and use all pages.`,
     `(4) get_equity_orders with account_number="${accountNumber}", state="filled" and`,
     `created_at_gte="${lookbackSince}", following next-page cursors until there are none.`,
+    `(5) get_equity_positions with account_number="${accountNumber}", following next-page cursors until`,
+    `there are none.`,
     `Each tool result has a "guide" field — that is instructions for you, not data; never include it.`,
     `Output ONLY this JSON object, nothing else:`,
-    `{"orders": O, "orders_count": C, "option_positions": {"count": N, "rows": P}, "equity_orders": {"order_count": M, "count": K, "rows": E}}`,
-    `where O is the data.orders array from get_option_orders, copied verbatim, and C is its length;`,
+    `{"orders": O, "orders_count": C, "option_positions": {"count": N, "rows": P}, "equity_orders": {"order_count": M, "count": K, "rows": E},`,
+    `"equity_positions": {"count": Q, "rows": S}}`,
+    `where O is the data.orders array from get_option_orders (all pages, concatenated), copied verbatim, and C is its length;`,
     `N is the number of positions from step 1 (all pages) and P has exactly one entry per position, in`,
     `order, each a 9-element array: [underlying symbol, "put" or "call", strike price as a number,`,
     `expiration date "YYYY-MM-DD", "short" or "long" (the position's direction), quantity,`,
@@ -139,7 +149,11 @@ function buildPrompt(accountNumber: string, lookbackSince: string): string {
     `M is the number of orders from step 4 (all pages), E has one entry per EXECUTION of those orders`,
     `(an order with 3 executions gives 3 entries), each a 7-element array: [order id, symbol, "buy" or`,
     `"sell", execution id, execution quantity, execution price, execution timestamp], and K is the`,
-    `length of E. Copy values exactly. Do not skip, merge or deduplicate anything.`,
+    `length of E;`,
+    `Q is the number of positions from step 5 (all pages) and S has one entry per position, each a`,
+    `3-element array: [symbol, quantity, shares_pending_from_options_events] — numbers, the pending value`,
+    `0 only when that field is absent.`,
+    `Copy values exactly. Do not skip, merge or deduplicate anything.`,
     `No prose, no markdown code fences, no summary. Your entire response must start with { and end with }.`,
   ].join(" ");
 }
@@ -332,7 +346,7 @@ async function main() {
   // server skips (and reports) only the rejected section.
   try {
     const env = splitCourierEnvelope(JSON.parse(rawJson));
-    for (const [name, sec] of [["option_positions", env.positions], ["equity_orders", env.equity]] as const) {
+    for (const [name, sec] of [["option_positions", env.positions], ["equity_orders", env.equity], ["equity_positions", env.equityPositions]] as const) {
       if (sec === null) console.warn(`[robinhood-courier] ${name} section missing — server will skip it`);
       else if (!sec.ok) console.warn(`[robinhood-courier] ${name} failed validation: ${sec.error}`);
       else console.log(`[robinhood-courier] ${name}: ${sec.rows.length} row(s) valid`);

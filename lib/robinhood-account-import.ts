@@ -496,6 +496,11 @@ export async function ingestAndProcessRobinhoodOrders(
     const rec = await reconcileRobinhoodPositions(adminUserId, envelope.positions.rows, orders, {
       lookbackSince: opts.lookbackSince,
       runRowId: opts.runRowId,
+      // Both equity sections valid, or no share evidence at all.
+      equity:
+        envelope.equity?.ok && envelope.equityPositions?.ok
+          ? { executions: envelope.equity.rows, positions: envelope.equityPositions.rows }
+          : null,
     });
     report.reconcile = { expired: rec.expired, assigned: rec.assigned };
     report.warnings.push(...rec.warnings);
@@ -519,7 +524,12 @@ export async function ingestAndProcessRobinhoodOrders(
   const runRow = {
     account_number: accountNumber,
     broker: "robinhood",
-    lookback_since: opts?.lookbackSince ?? null,
+    // Stamped ONLY when this run's orders provably all arrived
+    // (orders_count matched) and every execution landed: reconcile reads
+    // stamped rows as complete order windows (coveredSince in
+    // lib/robinhood-reconcile.ts). A partial run leaves it null, so it
+    // can't bridge a gap for a later run.
+    lookback_since: envelope.ordersComplete === true && landFailures === 0 ? (opts?.lookbackSince ?? null) : null,
     orders_seen: report.ordersSeen,
     executions_seen: report.executionsSeen,
     executions_landed: report.executionsLanded,

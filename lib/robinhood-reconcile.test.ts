@@ -9,6 +9,9 @@ import {
   needsExpiryClose,
   orderCoverageOk,
   implausibleEmptySnapshot,
+  coveredSince,
+  contractCovered,
+  shareEvidence,
   type AppShortLeg,
   type BrokerShortPosition,
   type Drop,
@@ -45,7 +48,13 @@ test("NOW $122P 12/18 x12 (real 2026-12-17): broker 0, before expiry → early a
   assert.equal(drops.length, 1);
   assert.equal(drops[0].contracts, 12);
   assert.equal(needsExpiryClose(drops[0], TODAY), false);
-  assert.deepEqual(decideDrop(drops[0], null, TODAY), { action: "assign", date: TODAY, price: 122, early: true });
+  // Corroborated by 1,200 shares arriving at Robinhood.
+  assert.deepEqual(decideDrop(drops[0], null, TODAY, 1200), { action: "assign", date: TODAY, price: 122, early: true });
+  // No share evidence → no action (a close whose order isn't in the payload looks the same).
+  const unconfirmed = decideDrop(drops[0], null, TODAY, 1199);
+  assert.equal(unconfirmed.action, "none");
+  assert.equal(unconfirmed.action === "none" && unconfirmed.level, "warn");
+  assert.equal(decideDrop(drops[0], null, TODAY, null).action, "none");
   assert.deepEqual(allocateDrop(drops[0].rows, 12), [{ positionId: l.positionId, contracts: 12, split: false }]);
 });
 
@@ -63,7 +72,7 @@ test("partial: app 12, broker 6 → assign 6 split off the row", () => {
   const l = leg("NOW", 124, "2027-01-15", 12);
   const { drops } = findDrops([l], [pos("NOW", 124, "2027-01-15", 6)], none);
   assert.equal(drops[0].contracts, 6);
-  assert.equal(decideDrop(drops[0], null, TODAY).action, "assign");
+  assert.equal(decideDrop(drops[0], null, TODAY, 600).action, "assign");
   assert.deepEqual(allocateDrop(drops[0].rows, 6), [{ positionId: l.positionId, contracts: 6, split: true }]);
 });
 
@@ -75,7 +84,8 @@ test("HIMS $17P 11/13 x30 (real): past expiry, 11/13 close $19.73 → expired wo
 
 test("past expiry ITM → assigned dated the expiry; unknown close or pin band → leave and warn", () => {
   const { drops } = findDrops([leg("HIMS", 17, "2026-11-13", 30)], [], none);
-  assert.deepEqual(decideDrop(drops[0], 15.5, TODAY), { action: "assign", date: "2026-11-13", price: 15.5, early: false });
+  assert.deepEqual(decideDrop(drops[0], 15.5, TODAY, 3000), { action: "assign", date: "2026-11-13", price: 15.5, early: false });
+  assert.equal(decideDrop(drops[0], 15.5, TODAY, 0).action, "none");
   const unknown = decideDrop(drops[0], null, TODAY);
   assert.equal(unknown.action, "none");
   assert.equal(unknown.action === "none" && unknown.level, "warn");
@@ -162,4 +172,43 @@ test("implausibleEmptySnapshot: no broker shorts while the app holds 2+ unexpire
   assert.equal(implausibleEmptySnapshot([leg("NOW", 122, "2026-12-18", 12)], [], TODAY), false);
   // Expired legs don't count: they are expected to be gone.
   assert.equal(implausibleEmptySnapshot([leg("HIMS", 17, "2026-11-13", 30), leg("X", 5, "2026-11-20", 1)], [], TODAY), false);
+});
+
+test("coveredSince: union of complete order windows walked back from now; a gap stops it", () => {
+  const now = "2026-12-20T12:00:00Z";
+  const chained = [
+    { from: "2026-11-24T12:00:00Z", to: "2026-12-01T12:00:00Z" },
+    { from: "2026-11-30T12:00:00Z", to: "2026-12-07T12:00:00Z" },
+    { from: "2026-12-06T12:00:00Z", to: "2026-12-13T12:00:00Z" },
+    { from: "2026-12-13T12:00:00Z", to: now },
+  ];
+  assert.equal(coveredSince(chained, now), "2026-11-24T12:00:00Z");
+  assert.equal(contractCovered("2026-11-25T00:00:00Z", chained, now), true);
+  const gap = [chained[0], chained[3]];
+  assert.equal(coveredSince(gap, now), "2026-12-13T12:00:00Z");
+  assert.equal(contractCovered("2026-12-01T00:00:00Z", gap, now), false);
+  // A contract opened after the gap is fine.
+  assert.equal(contractCovered("2026-12-14T00:00:00Z", gap, now), true);
+  // Nothing reaching now → not covered at all.
+  assert.equal(coveredSince([chained[0]], now), null);
+});
+
+test("shareEvidence: broker shares + pending + unrecorded sales beyond the app's lots, never negative", () => {
+  assert.equal(shareEvidence({ brokerShares: 1200, pendingFromOptions: 0, unrecordedSellShares: 0, appLotShares: 0 }), 1200);
+  // Assigned 1,200 and already sold 600 of them before the run.
+  assert.equal(shareEvidence({ brokerShares: 600, pendingFromOptions: 0, unrecordedSellShares: 600, appLotShares: 0 }), 1200);
+  // Shares the app already holds in a lot aren't new evidence.
+  assert.equal(shareEvidence({ brokerShares: 600, pendingFromOptions: 0, unrecordedSellShares: 0, appLotShares: 600 }), 0);
+  assert.equal(shareEvidence({ brokerShares: 0, pendingFromOptions: 1200, unrecordedSellShares: 0, appLotShares: 0 }), 1200);
+  assert.equal(shareEvidence({ brokerShares: 0, pendingFromOptions: 0, unrecordedSellShares: 0, appLotShares: 600 }), 0);
+});
+
+test("capActions: budget is contracts — a drop bigger than what's left is cut, the rest deferred", () => {
+  const mk = (key: string, contracts: number) => ({
+    drop: { key, symbol: "X", strike: 1, expiry: "2027-01-15", optionType: "put" as const, appRemaining: contracts, brokerQuantity: 0, contracts, rows: [] },
+    decision: { action: "assign" as const, date: TODAY, price: 1, early: true },
+  });
+  const { act, deferred } = capActions([mk("A", 6), mk("B", 6), mk("C", 1)], 10);
+  assert.deepEqual(act.map((a) => [a.drop.key, a.drop.contracts]), [["A", 6], ["B", 4]]);
+  assert.deepEqual(deferred.map((d) => d.key), ["B", "C"]);
 });

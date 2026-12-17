@@ -18,8 +18,12 @@
 //        "YYYY-MM-DD", "short"|"long", quantity, pending_assignment_quantity,
 //        pending_expiration_quantity, pending_exercise_quantity], ...]},
 //     "equity_orders": {"order_count": M, "count": N, "rows": [[order_id, symbol,
-//        "buy"|"sell", execution_id, quantity, price, timestamp], ...]}
+//        "buy"|"sell", execution_id, quantity, price, timestamp], ...]},
+//     "equity_positions": {"count": N, "rows": [[symbol, quantity,
+//        shares_pending_from_options_events], ...]}
 //   }
+// equity_positions is the share evidence reconcile needs before it records
+// an assignment (lib/robinhood-reconcile.ts shareEvidence).
 // A bare orders array (the pre-2026-12 courier) is still accepted by the
 // importer; it simply carries neither section.
 //
@@ -63,6 +67,8 @@ export type EquityExecution = {
   price: number;
   timestamp: string;
 };
+
+export type BrokerEquityPosition = { symbol: string; quantity: number; pendingFromOptions: number };
 
 export type SectionResult<T> = { ok: true; rows: T[] } | { ok: false; error: string };
 
@@ -154,6 +160,31 @@ export function validateEquityOrders(raw: unknown): SectionResult<EquityExecutio
   return { ok: true, rows: out };
 }
 
+export function validateEquityPositions(raw: unknown): SectionResult<BrokerEquityPosition> {
+  const s = section(raw, "equity_positions");
+  if (typeof s === "string") return { ok: false, error: s };
+  const out: BrokerEquityPosition[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < s.rows.length; i++) {
+    const r = s.rows[i];
+    if (!Array.isArray(r) || r.length !== 3) {
+      return { ok: false, error: `equity_positions row ${i}: expected 3 fields [symbol, quantity, shares_pending_from_options_events]` };
+    }
+    const [symbol, qtyRaw, pendRaw] = r as unknown[];
+    if (typeof symbol !== "string" || !SYMBOL_RE.test(symbol)) return { ok: false, error: `equity_positions row ${i}: bad symbol ${JSON.stringify(symbol)}` };
+    const quantity = num(qtyRaw);
+    const pending = num(pendRaw);
+    // Fractional shares are real (DRIP); negative or non-numeric is a defect.
+    if (quantity === null || quantity < 0 || pending === null || pending < 0) {
+      return { ok: false, error: `equity_positions row ${i} (${symbol}): bad quantities ${JSON.stringify([qtyRaw, pendRaw])}` };
+    }
+    if (seen.has(symbol)) return { ok: false, error: `equity_positions row ${i}: duplicate symbol ${symbol}` };
+    seen.add(symbol);
+    out.push({ symbol, quantity, pendingFromOptions: pending });
+  }
+  return { ok: true, rows: out };
+}
+
 export type CourierEnvelope = {
   orders: unknown;
   /** orders_count matched orders.length. null = no envelope (old courier).
@@ -163,22 +194,24 @@ export type CourierEnvelope = {
   ordersComplete: boolean | null;
   positions: SectionResult<BrokerOptionPosition> | null;
   equity: SectionResult<EquityExecution> | null;
+  equityPositions: SectionResult<BrokerEquityPosition> | null;
 };
 
 /** Splits a parsed courier body into its parts. A missing section is
  * null (old courier, or not asked for); a present one is validated. */
 export function splitCourierEnvelope(parsed: unknown): CourierEnvelope {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { orders: parsed, ordersComplete: null, positions: null, equity: null };
+    return { orders: parsed, ordersComplete: null, positions: null, equity: null, equityPositions: null };
   }
   const obj = parsed as Record<string, unknown>;
-  if (!("option_positions" in obj) && !("equity_orders" in obj)) {
-    return { orders: parsed, ordersComplete: null, positions: null, equity: null };
+  if (!("option_positions" in obj) && !("equity_orders" in obj) && !("equity_positions" in obj)) {
+    return { orders: parsed, ordersComplete: null, positions: null, equity: null, equityPositions: null };
   }
   return {
     orders: obj.orders,
     ordersComplete: Array.isArray(obj.orders) && obj.orders_count === obj.orders.length,
     positions: "option_positions" in obj ? validateOptionPositions(obj.option_positions) : null,
     equity: "equity_orders" in obj ? validateEquityOrders(obj.equity_orders) : null,
+    equityPositions: "equity_positions" in obj ? validateEquityPositions(obj.equity_positions) : null,
   };
 }

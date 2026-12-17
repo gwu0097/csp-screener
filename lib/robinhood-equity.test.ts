@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { classifyEquityExecution, equityExternalId, etDate, type EquityContext, type EquitySellRow } from "./robinhood-equity.ts";
+import {
+  aggregateOrders,
+  buildExistingSales,
+  classifyEquityExecution,
+  equityExternalId,
+  etDate,
+  unrecordedSellShares,
+  type EquityContext,
+  type EquitySellRow,
+} from "./robinhood-equity.ts";
 
 const ctx = (over: Partial<EquityContext> = {}): EquityContext => ({
   openLotSymbols: new Set(["NOW"]),
@@ -70,4 +79,55 @@ test("a matching hand-entered sale (no broker id) is not imported twice", () => 
     ctx({ existingSales: [{ symbol: "NOW", date: "2026-12-16", shares: 100, price: 121.5, externalId: "rh-equity-exec-zzzz" }] }),
   );
   assert.equal(other.kind, "submit");
+});
+
+test("aggregateOrders: shares summed and price share-weighted per order", () => {
+  const t = aggregateOrders([
+    { orderId: "o1", shares: 400, price: 78 },
+    { orderId: "o1", shares: 200, price: 77.4 },
+    { orderId: "o2", shares: 100, price: 10 },
+  ]);
+  assert.equal(t.get("o1")?.shares, 600);
+  assert.ok(Math.abs((t.get("o1")?.price ?? 0) - 77.8) < 1e-9);
+  assert.equal(t.get("o2")?.shares, 100);
+});
+
+test("buildExistingSales: close fills on open AND closed lots, recent only", () => {
+  const sales = buildExistingSales(
+    [{ id: "closed", symbol: "NOW" }, { id: "open", symbol: "NOW" }],
+    [
+      { position_id: "closed", fill_type: "close", contracts: 600, premium: 77.8, fill_date: "2026-12-17", external_id: null },
+      { position_id: "closed", fill_type: "open", contracts: 600, premium: 120, fill_date: "2026-12-10", external_id: null },
+      { position_id: "open", fill_type: "close", contracts: 100, premium: 80, fill_date: "2026-10-01", external_id: null },
+      { position_id: "other", fill_type: "close", contracts: 100, premium: 80, fill_date: "2026-12-17", external_id: null },
+    ],
+    "2026-11-17",
+  );
+  assert.deepEqual(sales, [{ symbol: "NOW", date: "2026-12-17", shares: 600, price: 77.8, externalId: null }]);
+});
+
+test("a hand-entered sale is recognised even when it closed the only lot (no wait, no double import later)", () => {
+  const v = classifyEquityExecution(
+    sell({ shares: 600, price: 77.8 }),
+    ctx({ openLotSymbols: new Set(), existingSales: [{ symbol: "NOW", date: "2026-12-16", shares: 600, price: 77.8, externalId: null }] }),
+  );
+  assert.equal(v.kind === "review" && v.outcome, "skipped_possible_manual_duplicate");
+});
+
+test("unrecordedSellShares: excludes recorded ids, hand-entered matches (per order) and buys", () => {
+  const rows = [
+    sell({ externalId: "rh-equity-exec-a", shares: 400, price: 77.8, orderId: "o1" }),
+    sell({ externalId: "rh-equity-exec-b", shares: 200, price: 77.8, orderId: "o1" }),
+    sell({ externalId: "rh-equity-exec-c", shares: 300, price: 80, orderId: "o2" }),
+    sell({ externalId: "rh-equity-exec-d", shares: 100, price: 81, orderId: "o3" }),
+    sell({ side: "buy", externalId: "rh-equity-exec-e", shares: 50, orderId: "o4" }),
+  ];
+  const totals = aggregateOrders(rows.map((r) => ({ orderId: r.orderId!, shares: r.shares, price: r.price })));
+  const out = unrecordedSellShares(
+    rows,
+    new Set(["rh-equity-exec-d"]),
+    [{ symbol: "NOW", date: "2026-12-16", shares: 600, price: 77.8, externalId: null }],
+    totals,
+  );
+  assert.equal(out.get("NOW"), 300);
 });

@@ -20,11 +20,12 @@ import {
   findDrops,
   implausibleEmptySnapshot,
   orderCoverageOk,
+  contractCovered,
   type AppShortLeg,
   type BrokerShortPosition,
 } from "./robinhood-reconcile.ts";
 import { splitCourierEnvelope, validateEquityOrders, validateOptionPositions } from "./robinhood-courier-payload.ts";
-import { classifyEquityExecution, type EquityContext } from "./robinhood-equity.ts";
+import { aggregateOrders, buildExistingSales, classifyEquityExecution, type EquityContext } from "./robinhood-equity.ts";
 import { closeOnDate, expiryPriceSource } from "./expiry-classify.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -133,8 +134,10 @@ test("partial early assignment: 4 of 6 gone across two rows -> oldest row whole,
     { positionId: "old", contracts: 3, split: false },
     { positionId: "new", contracts: 1, split: true },
   ]);
-  const d = decideDrop(drops[0], null, "2026-12-17");
+  // Early assignment needs the shares (fix round 1): 400 seen -> assign; none -> no action.
+  const d = decideDrop(drops[0], null, "2026-12-17", 400);
   assert.deepEqual(d, { action: "assign", date: "2026-12-17", price: 125, early: true });
+  assert.equal(decideDrop(drops[0], null, "2026-12-17", 399).action, "none");
 });
 
 // ---------------------------------------------------------------- expiry-day timing
@@ -148,7 +151,10 @@ test("day after expiry: OTM close -> expire dated expiry; ITM -> assign dated ex
   const { drops } = findDrops([leg({ symbol: "ORCL", strike: 74, expiry: "2026-12-18", remaining: 10 })], [], new Map());
   const d = drops[0];
   assert.deepEqual(decideDrop(d, 80, "2026-12-19"), { action: "expire", date: "2026-12-18", close: 80 });
-  assert.deepEqual(decideDrop(d, 70, "2026-12-21"), { action: "assign", date: "2026-12-18", price: 70, early: false });
+  assert.deepEqual(decideDrop(d, 70, "2026-12-21", 1000), { action: "assign", date: "2026-12-18", price: 70, early: false });
+  // ITM but no shares seen (fix round 1): leave it pending, don't guess.
+  assert.equal(decideDrop(d, 70, "2026-12-21", 0).action, "none");
+  assert.equal(decideDrop(d, 70, "2026-12-21", null).action, "none");
   assert.equal(decideDrop(d, 74.2, "2026-12-19").action, "none");
   assert.equal(decideDrop(d, null, "2026-12-19").action, "none");
   assert.equal(decideDrop(d, Number.NaN, "2026-12-19").action, "none");
@@ -217,15 +223,15 @@ test("coverage: previous clean run inside the lookback -> ok; none, or older -> 
 //   stamps lookback_since; run C 2026-12-20 12:00 (lookback 12-13 02:00)
 //   -> prev = B -> ok. A buy-to-close that filled 12-05 (never in any
 //   window) now reads as an early assignment.
-test("DEFECT: coverage is not transitive - the run after a post-gap run reconciles across the gap", { todo: "reconcile-apply.ts:102-105 accepts a previous run that had no coverage itself" }, () => {
-  type Run = { finishedAt: string; lookbackSince: string; coverage: boolean };
-  const runs: Run[] = [];
-  // Exactly what reconcile-apply does: newest previous run with lookback_since and run_finished_at >= lookback.
+test("DEFECT (fixed): coverage is not transitive - the run after a post-gap run reconciles across the gap", () => {
+  // What reconcile-apply now does: every complete run window (lookback_since
+  // stamped) plus this run's own, and the contract must be covered back to
+  // when it opened. The 6 NOW puts opened 11-30, before the gap.
+  const windows: Array<{ from: string; to: string }> = [];
+  const openedAt = "2026-11-30T15:00:00Z";
   const step = (finishedAt: string, lookbackSince: string): boolean => {
-    const prev = runs.filter((r) => r.finishedAt >= lookbackSince).at(-1);
-    const ok = orderCoverageOk(prev?.finishedAt ?? null, lookbackSince);
-    runs.push({ finishedAt, lookbackSince, coverage: ok });
-    return ok;
+    windows.push({ from: lookbackSince, to: finishedAt });
+    return contractCovered(openedAt, windows, finishedAt);
   };
   step("2026-12-01T12:00:00Z", "2026-11-24T12:00:00Z"); // run A
   assert.equal(step("2026-12-20T10:00:00Z", "2026-12-13T10:00:00Z"), false); // run B after the gap
@@ -238,23 +244,25 @@ test("DEFECT: coverage is not transitive - the run after a post-gap run reconcil
 // more than 7 days ago that fills now is never sent: no fill import, no
 // working-order block, and orders_count still matches. The position
 // vanishes from Robinhood with no order -> decideDrop says early assignment.
-test("DEFECT: a GTC buy-to-close created >7 days before it fills is read as an early assignment", { todo: "robinhood-courier.ts:127 filters orders by created_at, so the closing fill is invisible" }, () => {
+test("DEFECT (fixed): a GTC buy-to-close created >7 days before it fills is read as an early assignment", () => {
   // Day 0 (2026-12-01): sold 6 NOW 125P 2027-02-19 and placed a GTC BTC at 50%.
   // Day 16 (2026-12-17): the GTC fills; Robinhood no longer holds the position.
   const orders = [] as unknown[]; // created_at_gte 2026-12-10: the 12-01 GTC is outside the window
   const env = splitCourierEnvelope({ orders, orders_count: 0, option_positions: { count: 0, rows: [] } });
   assert.equal(env.ordersComplete, true); // every guard passes
   const { drops } = findDrops([leg({ createdAt: "2026-12-01T15:00:00Z" })], [], new Map());
-  const d = decideDrop(drops[0], null, "2026-12-17");
-  // A closed position must not be recorded as assigned.
-  assert.notEqual(d.action, "assign");
+  // A closed position must not be recorded as assigned: no shares arrived.
+  assert.notEqual(decideDrop(drops[0], null, "2026-12-17").action, "assign");
+  assert.notEqual(decideDrop(drops[0], null, "2026-12-17", 0).action, "assign");
+  // Shares the user already held aren't evidence: shareEvidence nets app lots off.
+  assert.notEqual(decideDrop(drops[0], null, "2026-12-17", 599).action, "assign");
 });
 
 // DEFECT 3. scripts/robinhood-courier.ts:127 (step 3) does not tell the
 // model to follow get_option_orders' next cursor (steps 1 and 4 do), and
 // the tool's per-page cap is fixed. orders_count is the length of what
 // was copied, so a dropped page passes ordersComplete.
-test("DEFECT: courier prompt follows the get_option_orders cursor", { todo: "robinhood-courier.ts:127 omits pagination for orders" }, () => {
+test("DEFECT (fixed): courier prompt follows the get_option_orders cursor", () => {
   const src = readFileSync(resolve(here, "../scripts/robinhood-courier.ts"), "utf8");
   const step3 = src.slice(src.indexOf("`(3) get_option_orders"), src.indexOf("`(4) get_equity_orders"));
   assert.match(step3, /cursor|next.page|all pages/i);
@@ -276,19 +284,22 @@ test("courier --allowedTools permits every robinhood tool the prompt names, and 
 
 // DEFECT 4 (minor). The commit message promises "Max 10 contracts per
 // run"; capActions caps DROPS, so one bad drop of 60 contracts acts in full.
-test("DEFECT: per-run cap bounds contracts, not just contract groups", { todo: "robinhood-reconcile.ts:179 caps actions, a single drop is unbounded" }, () => {
+test("DEFECT (fixed): per-run cap bounds contracts, not just contract groups", () => {
   const { drops } = findDrops([leg({ remaining: 60 })], [], new Map());
-  const decided = drops.map((drop) => ({ drop, decision: decideDrop(drop, null, "2026-12-17") }));
-  const { act } = capActions(decided, MAX_RECONCILE_ACTIONS_PER_RUN);
+  const decided = drops.map((drop) => ({ drop, decision: decideDrop(drop, null, "2026-12-17", 6000) }));
+  assert.equal(decided[0].decision.action, "assign");
+  const { act, deferred } = capActions(decided, MAX_RECONCILE_ACTIONS_PER_RUN);
   const contracts = act.reduce((s, a) => s + a.drop.contracts, 0);
-  assert.ok(contracts <= MAX_RECONCILE_ACTIONS_PER_RUN, `${contracts} contracts acted on in one run`);
+  assert.ok(contracts > 0 && contracts <= MAX_RECONCILE_ACTIONS_PER_RUN, `${contracts} contracts acted on in one run`);
+  // The rest is held for the next run, with a warning.
+  assert.equal(deferred.length, 1);
 });
 
 test("cap: 12 drops -> 10 act, 2 deferred with warnings; 'none' decisions don't use the cap", () => {
   const legs = Array.from({ length: 12 }, (_, i) => leg({ positionId: `p${i}`, strike: 100 + i, remaining: 1 }));
   const { drops } = findDrops(legs, [brk({ strike: 999 })], new Map());
   const decided = [
-    ...drops.map((drop) => ({ drop, decision: decideDrop(drop, null, "2026-12-17") })),
+    ...drops.map((drop) => ({ drop, decision: decideDrop(drop, null, "2026-12-17", 100) })),
     { drop: drops[0], decision: { action: "none" as const, level: "warn" as const, reason: "x" } },
   ];
   const { act, deferred } = capActions(decided, MAX_RECONCILE_ACTIONS_PER_RUN);
@@ -343,13 +354,22 @@ test("equity section: dropped order (rows cover fewer orders than order_count) r
 // to 14 days, unprocessed), and as soon as a new assignment opens a lot on
 // the same symbol (NOW was assigned weekly Nov-Dec) it is submitted and
 // sells the NEW lot a second time.
-test("DEFECT: a hand-entered sale that closed its lot is not seen; a later lot gets sold twice", { todo: "robinhood-equity-import.ts:132 reads sales only from open lots" }, () => {
+test("DEFECT (fixed): a hand-entered sale that closed its lot is not seen; a later lot gets sold twice", () => {
   const handEntered = { symbol: "NOW", date: "2026-12-17", shares: 600, price: 77.8021, externalId: null };
   // Run 1 (12-17): lot ee1e3a72 already closed by the hand-entered sale -> wait.
   const v1 = classifyEquityExecution({ ...sell, externalId: "rh-equity-exec-aaaaaaaa-1" }, ectx({ openLotSymbols: new Set() }));
   assert.equal(v1.kind, "wait");
-  // Run 2 (12-22): a new NOW assignment lot is open; import reads sales only from that open lot.
-  const ctxAsImportBuildsIt = ectx({ todayEt: "2026-12-22", existingSales: [] });
+  // Run 2 (12-22): a new NOW assignment lot is open; import now reads sales from recent lots in any status.
+  const lots = [
+    { id: "ee1e3a72", symbol: "NOW" }, // closed by the hand-entered sale
+    { id: "new-lot", symbol: "NOW" }, // open, from the next assignment
+  ];
+  const fills = [
+    { position_id: "ee1e3a72", fill_type: "open", contracts: 600, premium: 120, fill_date: "2026-12-15", external_id: null },
+    { position_id: "ee1e3a72", fill_type: "close", contracts: 600, premium: 77.8021, fill_date: "2026-12-17", external_id: null },
+    { position_id: "new-lot", fill_type: "open", contracts: 600, premium: 118, fill_date: "2026-12-22", external_id: null },
+  ];
+  const ctxAsImportBuildsIt = ectx({ todayEt: "2026-12-22", existingSales: buildExistingSales(lots, fills, "2026-11-22") });
   const v2 = classifyEquityExecution({ ...sell, externalId: "rh-equity-exec-aaaaaaaa-1" }, ctxAsImportBuildsIt);
   // What the classifier would need to see to refuse it:
   const v2Fixed = classifyEquityExecution({ ...sell, externalId: "rh-equity-exec-aaaaaaaa-1" }, ectx({ todayEt: "2026-12-22", existingSales: [handEntered] }));
@@ -357,10 +377,15 @@ test("DEFECT: a hand-entered sale that closed its lot is not seen; a later lot g
   assert.notEqual(v2.kind, "submit");
 });
 
-test("DEFECT: one order filled in 2 executions vs one hand-entered sale of the whole order -> both executions submitted", { todo: "robinhood-equity.ts:85-92 matches per execution on exact share count" }, () => {
+test("DEFECT (fixed): one order filled in 2 executions vs one hand-entered sale of the whole order -> both executions submitted", () => {
   const handEntered = { symbol: "NOW", date: "2026-12-17", shares: 600, price: 77.8, externalId: null };
-  const c = ectx({ existingSales: [handEntered] });
-  const a = classifyEquityExecution({ ...sell, shares: 400, price: 77.8, externalId: "rh-equity-exec-e1" }, c);
-  const b = classifyEquityExecution({ ...sell, shares: 200, price: 77.8, externalId: "rh-equity-exec-e2" }, c);
+  // Executions are aggregated per order before matching (import still writes one fill each).
+  const orderTotals = aggregateOrders([
+    { orderId: "ord-1", shares: 400, price: 77.8 },
+    { orderId: "ord-1", shares: 200, price: 77.8 },
+  ]);
+  const c = ectx({ existingSales: [handEntered], orderTotals });
+  const a = classifyEquityExecution({ ...sell, shares: 400, price: 77.8, externalId: "rh-equity-exec-e1", orderId: "ord-1" }, c);
+  const b = classifyEquityExecution({ ...sell, shares: 200, price: 77.8, externalId: "rh-equity-exec-e2", orderId: "ord-1" }, c);
   assert.ok(a.kind !== "submit" || b.kind !== "submit", "both executions of an already-entered sale would be imported");
 });

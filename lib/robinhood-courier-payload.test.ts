@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { splitCourierEnvelope, validateEquityOrders, validateOptionPositions } from "./robinhood-courier-payload.ts";
+import { splitCourierEnvelope, validateEquityOrders, validateEquityPositions, validateOptionPositions } from "./robinhood-courier-payload.ts";
 
 const posRow = (over: unknown[] = []) => {
   const base: unknown[] = ["NOW", "put", 125, "2027-02-19", "short", 6, 0, 0, 0];
@@ -78,7 +78,7 @@ test("equity_orders: defects reject the section", () => {
 
 test("splitCourierEnvelope: bare orders array (old courier) has no sections — reconcile can't run", () => {
   const e = splitCourierEnvelope([{ id: "o1" }]);
-  assert.deepEqual(e, { orders: [{ id: "o1" }], ordersComplete: null, positions: null, equity: null });
+  assert.deepEqual(e, { orders: [{ id: "o1" }], ordersComplete: null, positions: null, equity: null, equityPositions: null });
   const legacy = splitCourierEnvelope({ orders: [] });
   assert.equal(legacy.positions, null);
 });
@@ -102,4 +102,16 @@ test("splitCourierEnvelope: orders_count missing or short marks orders incomplet
   assert.equal(splitCourierEnvelope({ orders: [{}, {}], orders_count: 3, option_positions: sec }).ordersComplete, false);
   assert.equal(splitCourierEnvelope({ orders: [{}, {}], orders_count: 2, option_positions: sec }).ordersComplete, true);
   assert.equal(splitCourierEnvelope({ orders_count: 0, option_positions: sec }).ordersComplete, false);
+});
+
+test("equity_positions: valid rows (fractional and decimal strings) parse; defects reject", () => {
+  const r = validateEquityPositions({ count: 2, rows: [["NOW", "600.0000", "0"], ["SGOV", 12.3456, 0]] });
+  assert.ok(r.ok);
+  assert.deepEqual(r.rows[0], { symbol: "NOW", quantity: 600, pendingFromOptions: 0 });
+  assert.equal(validateEquityPositions({ count: 2, rows: [["NOW", 600, 0]] }).ok, false);
+  assert.equal(validateEquityPositions({ count: 2, rows: [["NOW", 600, 0], ["NOW", 1, 0]] }).ok, false);
+  assert.equal(validateEquityPositions({ count: 1, rows: [["NOW", -1, 0]] }).ok, false);
+  assert.equal(validateEquityPositions({ count: 1, rows: [["NOW", 600]] }).ok, false);
+  const env = splitCourierEnvelope({ orders: [], orders_count: 0, equity_positions: { count: 0, rows: [] } });
+  assert.equal(env.equityPositions?.ok, true);
 });

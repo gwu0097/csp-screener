@@ -7,7 +7,9 @@
 // lib/robinhood-account-import.ts AFTER the run's option fills are
 // imported (a close this run just recorded must not read as a drop) and
 // BEFORE its equity sells (a same-day share sale needs the lot this
-// creates).
+// creates). Assignments additionally need the shares to show up at
+// Robinhood (lib/robinhood-reconcile.ts shareEvidence), read from the
+// courier's equity_positions / equity_orders sections.
 import { createServerClient } from "@/lib/supabase";
 import { autoExpirePosition, fetchExpiryClose, recordAssignment, todayEasternIso } from "@/lib/expire-positions";
 import { createStockFromAssignment } from "@/lib/positions";
@@ -20,13 +22,18 @@ import {
   decideDrop,
   findDrops,
   needsExpiryClose,
-  orderCoverageOk,
+  contractCovered,
   implausibleEmptySnapshot,
+  shareEvidence,
+  type OrderWindow,
   type AppShortLeg,
   type BrokerShortPosition,
   type Decision,
   type Drop,
 } from "@/lib/robinhood-reconcile";
+import type { BrokerEquityPosition, EquityExecution } from "@/lib/robinhood-courier-payload";
+import { aggregateOrders, equityExternalId, etDate, unrecordedSellShares, type EquitySellRow } from "@/lib/robinhood-equity";
+import { loadEquityLots } from "@/lib/robinhood-equity-import";
 
 type Sb = ReturnType<typeof createServerClient>;
 
@@ -71,47 +78,30 @@ export async function reconcileRobinhoodPositions(
   adminUserId: string,
   broker: BrokerShortPosition[],
   orders: unknown[],
-  opts: { lookbackSince?: string; runRowId?: string; todayEt?: string; sb?: Sb } = {},
+  opts: {
+    lookbackSince?: string;
+    runRowId?: string;
+    todayEt?: string;
+    sb?: Sb;
+    /** This run's validated equity sections; null when either is missing
+     * or rejected — then no assignment can be corroborated. */
+    equity?: { executions: EquityExecution[]; positions: BrokerEquityPosition[] } | null;
+    now?: string;
+  } = {},
 ): Promise<ReconcileReport> {
   const sb = opts.sb ?? createServerClient();
   const todayEt = opts.todayEt ?? todayEasternIso();
   const report: ReconcileReport = { expired: 0, assigned: 0, warnings: [], errors: [] };
 
-  // Every close must already be imported before a missing position can
-  // mean assignment/expiration — see orderCoverageOk.
-  // "Clean" = the importer ran to the end and landed its orders: only
-  // that path stamps lookback_since on the run row (a courier failure,
-  // a "running" placeholder or a route error leaves it null). Not
-  // ok=true: a run whose only errors are per-fill import failures still
-  // landed every order, and those contracts are blocked below anyway.
-  // Filters instead of ordering: a placeholder's null finish time would
-  // sort first under a descending order.
-  const prevRes = opts.lookbackSince
-    ? await sb
-        .from("robinhood_account_poll_runs")
-        .select("id,run_finished_at")
-        .eq("broker", "robinhood")
-        .gte("lookback_since", "2000-01-01T00:00:00Z")
-        .gte("run_finished_at", opts.lookbackSince)
-        .limit(5)
-    : { data: [], error: null };
-  if (prevRes.error) {
-    report.errors.push(`reconcile: poll-run history read failed: ${prevRes.error.message}`);
+  if (!opts.lookbackSince) {
+    report.warnings.push("reconcile skipped: no order lookback sent — can't tell which closes the app has seen");
     return report;
   }
-  const prev = ((prevRes.data ?? []) as Array<{ id: string; run_finished_at: string | null }>).find(
-    (r) => r.id !== opts.runRowId && r.run_finished_at,
-  );
-  if (!orderCoverageOk(prev?.run_finished_at ?? null, opts.lookbackSince)) {
-    report.warnings.push(
-      `reconcile skipped: no clean courier run since ${opts.lookbackSince ?? "(no lookback sent)"} — a close may be missing, so a dropped position can't be read as assigned/expired`,
-    );
-    return report;
-  }
+  const now = opts.now ?? new Date().toISOString();
 
   const posRes = await sb
     .from("positions")
-    .select("id,symbol,strike,expiry,option_type,direction,position_type,created_at")
+    .select("id,symbol,strike,expiry,option_type,direction,position_type,created_at,opened_date")
     .eq("user_id", adminUserId)
     .eq("broker", "robinhood")
     .eq("status", "open")
@@ -130,6 +120,7 @@ export async function reconcileRobinhoodPositions(
     direction: string | null;
     position_type: string | null;
     created_at: string;
+    opened_date: string | null;
   }>).filter((r) => (r.position_type ?? "option") === "option" && r.direction !== "long");
   if ((posRes.data ?? []).length >= ROW_CAP) {
     report.errors.push(`reconcile: ${ROW_CAP}+ open rows — list may be cut off, not reconciling`);
@@ -191,8 +182,84 @@ export async function reconcileRobinhoodPositions(
     blocked.set(key, t.processed ? "an option fill for it failed to import" : "an option fill for it is still unprocessed");
   }
 
+  // Order coverage, per contract. Every order since the contract was
+  // opened must have reached the app, or a close filled in a courier
+  // outage reads as a drop. A window counts only if that run's orders
+  // all arrived and landed — the importer stamps lookback_since on the
+  // run row only then (lib/robinhood-account-import.ts). Coverage is the
+  // union of those windows walked back from now (coveredSince), so a run
+  // that merely overlaps a post-outage run proves nothing.
+  const openedAt = new Map<string, string>();
+  for (const r of rows) {
+    const t = [r.created_at, r.opened_date ? `${String(r.opened_date).slice(0, 10)}T00:00:00Z` : null]
+      .filter((x): x is string => !!x && Number.isFinite(Date.parse(x)))
+      .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+    const k = contractKey({ symbol: r.symbol, strike: Number(r.strike), expiry: r.expiry, optionType: "put" });
+    const prevT = openedAt.get(k);
+    if (t && (!prevT || Date.parse(t) < Date.parse(prevT))) openedAt.set(k, t);
+  }
+  const earliestOpen = Array.from(openedAt.values()).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? now;
+  const winRes = await sb
+    .from("robinhood_account_poll_runs")
+    .select("id,lookback_since,run_finished_at")
+    .eq("broker", "robinhood")
+    .gte("lookback_since", "2000-01-01T00:00:00Z")
+    .gte("run_finished_at", earliestOpen);
+  if (winRes.error || (winRes.data ?? []).length >= ROW_CAP) {
+    report.errors.push(`reconcile: poll-run history read failed or cut off: ${winRes.error?.message ?? `${ROW_CAP}+ rows`}`);
+    return report;
+  }
+  const windows: OrderWindow[] = ((winRes.data ?? []) as Array<{ id: string; lookback_since: string; run_finished_at: string }>)
+    .filter((r) => r.id !== opts.runRowId)
+    .map((r) => ({ from: r.lookback_since, to: r.run_finished_at }));
+  windows.push({ from: opts.lookbackSince, to: now }); // this run (orders complete, checked by the caller)
+  for (const [k, t] of Array.from(openedAt.entries())) {
+    if (!blocked.has(k) && !contractCovered(t, windows, now)) {
+      blocked.set(k, `orders since it opened (${t.slice(0, 10)}) weren't all received — a courier gap; a close may be missing`);
+    }
+  }
+
   const { drops, notes } = findDrops(legs, broker, blocked);
   for (const n of notes) if (n.level === "warn") report.warnings.push(n.message);
+
+  // Share evidence per symbol (null = no equity data: nothing can be
+  // assigned this run). Deducted as assignments claim it.
+  const evidence = new Map<string, number>();
+  let evidenceAvailable = false;
+  if (opts.equity && drops.length > 0) {
+    const symbols = Array.from(new Set(drops.map((d) => d.symbol)));
+    const sells: EquitySellRow[] = opts.equity.executions
+      .filter((x) => x.side === "sell" && symbols.includes(x.symbol))
+      .map((x) => ({
+        side: "sell",
+        symbol: x.symbol,
+        externalId: equityExternalId(x.executionId),
+        shares: x.quantity,
+        price: x.price,
+        date: etDate(x.timestamp),
+        orderId: x.orderId,
+      }));
+    try {
+      const lots = await loadEquityLots(sb, adminUserId, symbols, sells.map((x) => x.externalId), todayEt);
+      const orderTotals = aggregateOrders(opts.equity.executions.map((x) => ({ orderId: x.orderId, shares: x.quantity, price: x.price })));
+      const unrecorded = unrecordedSellShares(sells, lots.recordedExternalIds, lots.existingSales, orderTotals);
+      for (const sym of symbols) {
+        const bp = opts.equity.positions.find((p) => p.symbol === sym);
+        evidence.set(
+          sym,
+          shareEvidence({
+            brokerShares: bp?.quantity ?? 0,
+            pendingFromOptions: bp?.pendingFromOptions ?? 0,
+            unrecordedSellShares: unrecorded.get(sym) ?? 0,
+            appLotShares: Math.max(0, lots.openLotShares.get(sym) ?? 0),
+          }),
+        );
+      }
+      evidenceAvailable = true;
+    } catch (e) {
+      report.warnings.push(`reconcile: share evidence unavailable (${e instanceof Error ? e.message : e}) — no assignments this run`);
+    }
+  }
 
   const decided: Array<{ drop: Drop; decision: Decision }> = [];
   for (const drop of drops) {
@@ -204,10 +271,12 @@ export async function reconcileRobinhoodPositions(
         console.warn(`[robinhood-reconcile] expiry close ${drop.symbol} ${drop.expiry} failed: ${e instanceof Error ? e.message : e}`);
       }
     }
-    const decision = decideDrop(drop, close, todayEt);
+    const seen = evidenceAvailable ? (evidence.get(drop.symbol) ?? 0) : null;
+    const decision = decideDrop(drop, close, todayEt, seen);
+    if (decision.action === "assign" && seen !== null) evidence.set(drop.symbol, seen - drop.contracts * 100);
     if (decision.action === "none") {
       if (decision.level === "warn") report.warnings.push(`${drop.key}: app ${drop.appRemaining} vs Robinhood ${drop.brokerQuantity} — ${decision.reason}`);
-      logAction({ action: "none", key: drop.key, contracts: drop.contracts, reason: decision.reason });
+      logAction({ action: "none", key: drop.key, contracts: drop.contracts, sharesSeen: seen, reason: decision.reason });
     }
     decided.push({ drop, decision });
   }
