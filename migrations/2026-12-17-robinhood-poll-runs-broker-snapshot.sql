@@ -1,4 +1,4 @@
--- NOT APPLIED. Needs the owner's OK before it runs.
+-- Applied 2026-12-17 with the owner's OK.
 --
 -- The broker state a clean Robinhood courier run saw, so the next run can
 -- tell shares that ARRIVED (an assignment) from shares the user already
