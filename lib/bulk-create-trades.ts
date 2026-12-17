@@ -21,6 +21,7 @@ import {
   type PositionRow,
 } from "@/lib/positions";
 import { classifyIncomingFill } from "@/lib/fill-dedup";
+import { fifoLotCompare } from "@/lib/stock-lot-order";
 import { recordPositionOutcome } from "@/lib/post-earnings";
 import {
   captureCloseSnapshot,
@@ -745,15 +746,13 @@ export async function runBulkCreate(userId: string, body: BulkBody): Promise<Nex
     const lookup = await supabase
       .from("positions")
       .select(
-        "id,symbol,total_contracts,entry_stock_price,position_type,status,realized_pnl,notes,created_at",
+        "id,symbol,total_contracts,entry_stock_price,position_type,status,realized_pnl,notes,created_at,opened_date",
       )
       .eq("user_id", userId)
       .eq("symbol", symbol)
       .eq("broker", broker)
       .eq("position_type", "stock_long")
       .eq("status", "open")
-      // created_at only: lib/supabase's builder keeps just the last
-      // .order() call, and lots are created in the order they opened.
       .order("created_at", { ascending: true });
     if (lookup.error) {
       errors.push(`stock ${symbol}: lookup failed — ${lookup.error.message}`);
@@ -767,7 +766,12 @@ export async function runBulkCreate(userId: string, body: BulkBody): Promise<Nex
       status: string;
       realized_pnl: number | null;
       notes: string | null;
+      created_at: string;
+      opened_date: string | null;
     }>;
+    // FIFO by arrival day, then creation (lib/stock-lot-order.ts). In JS
+    // because lib/supabase's builder keeps only the last .order().
+    stockRows.sort(fifoLotCompare);
     if (stockRows.length === 0) {
       errors.push(
         `stock ${symbol}: no open stock_long position for broker=${broker}`,
