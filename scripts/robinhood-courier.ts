@@ -1,10 +1,27 @@
-// Robinhood option-fill courier. Runs headless Claude Code (the
-// user's Claude subscription — no API key involved) to call the
-// Robinhood MCP's get_option_orders, then POSTs the raw JSON to
-// app/api/robinhood-account/poll-transactions, which lands and
-// processes it (lib/robinhood-account-import.ts). Idempotent —
-// dedup is by execution_id on the server side, so an extra or late
-// fire, or a wider-than-strictly-needed lookback window, is harmless.
+// Robinhood account courier. Runs headless Claude Code (the user's
+// Claude subscription — no API key involved) to call the Robinhood MCP
+// and POSTs one JSON envelope to app/api/robinhood-account/poll-
+// transactions, which lands and processes it
+// (lib/robinhood-account-import.ts):
+//   - orders: get_option_orders' data.orders, verbatim (option fills);
+//   - option_positions: get_option_positions(nonzero=true), with each
+//     contract's strike/expiry from get_option_instruments(ids=...) when
+//     the position rows don't carry them — the server infers
+//     assignments/expirations from contracts that disappeared;
+//   - equity_orders: get_equity_orders(state=filled), one row per
+//     execution — sales of assigned shares.
+// The two new sections use the earnings courier's compact projection +
+// count pattern (lib/robinhood-courier-payload.ts validates them here and
+// again on the server): an LLM transcription can truncate, so each array
+// carries a count and a defect rejects that section — a rejected or
+// missing positions section means no reconcile, never "everything was
+// assigned". Idempotent — dedup is by execution_id on the server side,
+// so an extra or late fire, or a wider lookback window, is harmless.
+//
+// Positions are fetched FIRST, orders after: a close that fills between
+// the two calls then shows in the orders (and is imported) while the
+// positions still hold it — the safe direction. The reverse order would
+// show the position gone with no order to explain it.
 //
 // This is the one piece of the pipeline that ISN'T a plain server-side
 // poll: Robinhood's official agent MCP is reached through Claude Code
@@ -15,8 +32,8 @@
 // Discord, same as a Schwab reconnect-needed case — the user
 // reconnects it once and the courier resumes.
 //
-// The prompt deliberately asks for ONLY the data.orders array, not the
-// full tool response — the omitted "guide" field is pure LLM-facing
+// The prompt deliberately asks for only the data.orders array of
+// get_option_orders, not its full tool response — the omitted "guide" field is pure LLM-facing
 // instruction prose (unused by anything downstream) that's long and
 // intricate enough to be exactly the kind of content an LLM can
 // truncate or garble when asked to reproduce it verbatim. A
@@ -48,6 +65,7 @@ import {
   type CourierState,
   type Severity,
 } from "./courier-shared";
+import { splitCourierEnvelope } from "../lib/robinhood-courier-payload";
 
 // Module-level, not inside main() — see createRunClock.
 const RUN_CLOCK = createRunClock();
@@ -82,6 +100,49 @@ const BUDGET_WARNING_RATIO = 0.8;
 // dedup on the server, so overlap is intentional. See
 // migrations/2026-08-21-robinhood-account-transactions.sql.
 const LOOKBACK_DAYS = 7;
+
+// All four are read-only. Passed as one comma-separated --allowedTools
+// value (the CLI accepts a comma- or space-separated list).
+const ALLOWED_TOOLS = [
+  "mcp__robinhood__get_option_positions",
+  "mcp__robinhood__get_option_instruments",
+  "mcp__robinhood__get_option_orders",
+  "mcp__robinhood__get_equity_orders",
+].join(",");
+
+// Field names follow the MCP tool descriptions; get_option_positions'
+// rows are not documented to carry strike/expiry, hence the instrument
+// lookup by id (one call for all of them, the tool's documented `ids`
+// filter) — cheaper and complete, unlike matching against the 7-day
+// order window, which misses anything opened earlier.
+function buildPrompt(accountNumber: string, lookbackSince: string): string {
+  return [
+    `Use only these read-only robinhood MCP tools; never place, cancel or modify anything.`,
+    `Make the calls one after another in this order, not in parallel:`,
+    `(1) get_option_positions with account_number="${accountNumber}" and nonzero=true; if the result`,
+    `has a next-page cursor, call again with it until there is none, and use all pages.`,
+    `(2) If those positions don't include each contract's strike price and expiration date, call`,
+    `get_option_instruments with ids set to the comma-separated option ids of all the positions; for any`,
+    `id not returned, call it again for those ids with state="expired".`,
+    `(3) get_option_orders with account_number="${accountNumber}" and created_at_gte="${lookbackSince}".`,
+    `(4) get_equity_orders with account_number="${accountNumber}", state="filled" and`,
+    `created_at_gte="${lookbackSince}", following next-page cursors until there are none.`,
+    `Each tool result has a "guide" field — that is instructions for you, not data; never include it.`,
+    `Output ONLY this JSON object, nothing else:`,
+    `{"orders": O, "orders_count": C, "option_positions": {"count": N, "rows": P}, "equity_orders": {"order_count": M, "count": K, "rows": E}}`,
+    `where O is the data.orders array from get_option_orders, copied verbatim, and C is its length;`,
+    `N is the number of positions from step 1 (all pages) and P has exactly one entry per position, in`,
+    `order, each a 9-element array: [underlying symbol, "put" or "call", strike price as a number,`,
+    `expiration date "YYYY-MM-DD", "short" or "long" (the position's direction), quantity,`,
+    `pending_assignment_quantity, pending_expiration_quantity, pending_exercise_quantity] — quantities as`,
+    `numbers, 0 only when that field is absent from the position;`,
+    `M is the number of orders from step 4 (all pages), E has one entry per EXECUTION of those orders`,
+    `(an order with 3 executions gives 3 entries), each a 7-element array: [order id, symbol, "buy" or`,
+    `"sell", execution id, execution quantity, execution price, execution timestamp], and K is the`,
+    `length of E. Copy values exactly. Do not skip, merge or deduplicate anything.`,
+    `No prose, no markdown code fences, no summary. Your entire response must start with { and end with }.`,
+  ].join(" ");
+}
 
 const STATE_DIR = resolve(homedir(), "Library/Application Support/csp-screener");
 const STATE_PATH = resolve(STATE_DIR, "robinhood-courier-state.json");
@@ -244,20 +305,9 @@ async function main() {
   const lookbackSince = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
   console.log(`[${nowIso}] robinhood courier — account ${ACCOUNT_NUMBER}, lookback since ${lookbackSince}`);
 
-  const prompt = [
-    `Call the robinhood MCP tool get_option_orders with account_number="${ACCOUNT_NUMBER}"`,
-    `and created_at_gte="${lookbackSince}". Do not call any other tool.`,
-    `Do not place, cancel, or modify any order.`,
-    `The tool result has a top-level "data.orders" array and a separate "guide"`,
-    `field — the guide field is instructions for you, not order data; do NOT`,
-    `include it or any other part of the response in your output.`,
-    `Output ONLY the JSON array found at data.orders, nothing else: no prose,`,
-    `no markdown code fences, no summary, no commentary, no wrapping object.`,
-    `Your entire response must be exactly that array, starting with [ and`,
-    `ending with ].`,
-  ].join(" ");
+  const prompt = buildPrompt(ACCOUNT_NUMBER, lookbackSince);
 
-  const run = runHeadlessClaude(prompt, "mcp__robinhood__get_option_orders", CLAUDE_TIMEOUT_MS);
+  const run = runHeadlessClaude(prompt, ALLOWED_TOOLS, CLAUDE_TIMEOUT_MS);
   if (!run.ok) {
     await fail(run.outcomePhrase, run.detail);
     return;
@@ -274,6 +324,21 @@ async function main() {
       `${msg} — nothing submitted. Raw output (${stdout.length} chars): ${truncateWithNote(stdout, 500)}`,
     );
     return;
+  }
+
+  // Same section checks the server runs — logged here so a bad
+  // transcription is visible in the local log too. Not a reason to hold
+  // the POST: the option fills in `orders` are still good, and the
+  // server skips (and reports) only the rejected section.
+  try {
+    const env = splitCourierEnvelope(JSON.parse(rawJson));
+    for (const [name, sec] of [["option_positions", env.positions], ["equity_orders", env.equity]] as const) {
+      if (sec === null) console.warn(`[robinhood-courier] ${name} section missing — server will skip it`);
+      else if (!sec.ok) console.warn(`[robinhood-courier] ${name} failed validation: ${sec.error}`);
+      else console.log(`[robinhood-courier] ${name}: ${sec.rows.length} row(s) valid`);
+    }
+  } catch {
+    // unparseable JSON is caught by the server's own parse below
   }
 
   let res: Response;
@@ -302,7 +367,17 @@ async function main() {
   const rawBody = await res.text().catch(() => "");
   let json: {
     ok?: boolean;
-    report?: { ordersSeen: number; executionsSeen: number; executionsLanded: number; tradesSubmitted: number; skipped: number; errors: string[] };
+    report?: {
+      ordersSeen: number;
+      executionsSeen: number;
+      executionsLanded: number;
+      tradesSubmitted: number;
+      skipped: number;
+      reconcile?: { expired: number; assigned: number } | null;
+      equity?: { seen: number; landed: number; salesSubmitted: number; skipped: number; waiting: number } | null;
+      warnings?: string[];
+      errors: string[];
+    };
     error?: string;
   } = {};
   try {
@@ -337,9 +412,13 @@ async function main() {
   }
 
   const r = json.report;
+  const rec = r?.reconcile ? ` expired=${r.reconcile.expired} assigned=${r.reconcile.assigned}` : " reconcile=off";
+  const eq = r?.equity ? ` stockSales=${r.equity.salesSubmitted} equitySkipped=${r.equity.skipped} equityWaiting=${r.equity.waiting}` : "";
+  const warnings = r?.warnings ?? [];
+  const warnText = warnings.length > 0 ? `\n⚠️ ${warnings.length} to review: ${truncateWithNote(warnings.join("; "), 900)}` : "";
   await succeed(
     r?.tradesSubmitted ?? 0,
-    `orders=${r?.ordersSeen ?? 0} executions=${r?.executionsSeen ?? 0} landed=${r?.executionsLanded ?? 0} submitted=${r?.tradesSubmitted ?? 0} skipped=${r?.skipped ?? 0}`,
+    `orders=${r?.ordersSeen ?? 0} executions=${r?.executionsSeen ?? 0} landed=${r?.executionsLanded ?? 0} submitted=${r?.tradesSubmitted ?? 0} skipped=${r?.skipped ?? 0}${rec}${eq}${warnText}`,
   );
 }
 
