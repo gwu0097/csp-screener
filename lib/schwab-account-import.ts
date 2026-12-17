@@ -607,6 +607,7 @@ async function pollOneAccount(
 
   type BulkCreateJson = {
     errors?: string[];
+    skipped?: string[];
     duplicates?: string[];
     requires_confirmation?: boolean;
     positions_created?: number;
@@ -668,6 +669,9 @@ async function pollOneAccount(
     const json = (await result.json()) as BulkCreateJson;
     noteEnrich(json);
 
+    // bulk-create answers 200 even when it skipped rows (bad dates), so a
+    // skip must surface as an error, not hide behind "submitted".
+    for (const sk of json.skipped ?? []) errors.push(`bulk-create skipped a row: ${sk}`);
     if (result.status === 200) {
       base.tradesSubmitted = pending.length;
       for (const p of pending) {

@@ -22,6 +22,7 @@ import {
 } from "@/lib/positions";
 import { classifyIncomingFill } from "@/lib/fill-dedup";
 import { fifoLotCompare } from "@/lib/stock-lot-order";
+import { fillDateProblem } from "@/lib/fill-date-check";
 import { recordPositionOutcome } from "@/lib/post-earnings";
 import {
   captureCloseSnapshot,
@@ -234,34 +235,6 @@ function normalizeBroker(b?: string | null): string {
   return (b ?? "schwab").toLowerCase();
 }
 
-// Whole days between two YYYY-MM-DD strings (a − b).
-function daysBetween(a: string, b: string): number {
-  return Math.round(
-    (Date.parse(a + "T00:00:00Z") - Date.parse(b + "T00:00:00Z")) / 86_400_000,
-  );
-}
-
-// A fill date is invalid when it lands on a weekend (US markets
-// closed), is in the future, or is more than 30 days before the
-// import date — the time-as-date screenshot bug produced dates months
-// in the past (e.g. "3:26" → 2026-03-26) that the future-only check
-// never caught. Returns the rejection reason, or null when valid.
-// The import date itself can be any day; only the FILL date must be
-// a plausible trading day.
-function fillDateProblem(fillDate: string, importDate: string): string | null {
-  const dow = new Date(fillDate + "T00:00:00Z").getUTCDay();
-  if (dow === 6 || dow === 0) {
-    return `falls on a ${dow === 6 ? "Saturday" : "Sunday"} — markets are closed`;
-  }
-  if (fillDate > importDate) {
-    return "is in the future";
-  }
-  if (daysBetween(importDate, fillDate) > 30) {
-    return "is more than 30 days before this import — likely a misparsed date";
-  }
-  return null;
-}
-
 // Options never expire on Sat/Sun. Broker screenshots (ThinkOrSwim, etc.)
 // sometimes display weekly settlement dates (the Sunday after expiry) or
 // the model parses "APR 24 '26" ambiguously and lands on 04-26. Snap any
@@ -435,7 +408,7 @@ export async function runBulkCreate(userId: string, body: BulkBody): Promise<Nex
     // time-as-date screenshot bug cleaned up 2026-07-06. Skips just
     // this row; the rest of the batch imports.
     const todayP = todayPst();
-    const dateProblem = fillDateProblem(fillDate, todayP);
+    const dateProblem = fillDateProblem(fillDate, todayP, { brokerSourced: !!input.externalId });
     if (dateProblem) {
       skipped.push(
         `${symbol} ${input.action} ${input.contracts} @ $${input.premium}: fill date ${fillDate} ${dateProblem} — row skipped, correct the date and re-import it`,
@@ -730,7 +703,7 @@ export async function runBulkCreate(userId: string, body: BulkBody): Promise<Nex
       errors.push(`stock ${symbol}: price must be ≥ 0`);
       continue;
     }
-    const stockDateProblem = fillDateProblem(date, todayPst());
+    const stockDateProblem = fillDateProblem(date, todayPst(), { brokerSourced: !!s.externalId });
     if (stockDateProblem) {
       skipped.push(
         `stock ${symbol} sell ${shares} @ $${price}: fill date ${date} ${stockDateProblem} — row skipped, correct the date and re-import it`,
