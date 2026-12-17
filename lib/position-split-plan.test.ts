@@ -60,3 +60,40 @@ test("same-day fills order by time, then id; timestamps are sliced to dates", ()
   assert.ok(p.ok);
   assert.deepEqual(p.moves, [{ fillId: "early", contracts: 2, whole: true }]);
 });
+
+test("NOW $125P 2/19 on 12-15 (real): 3 contracts come from the two rows' 12-08 contracts, not the 12-17 ones", async () => {
+  const { allocateEventAcrossRows } = await import("./position-split-plan.ts");
+  const a = allocateEventAcrossRows(
+    [
+      { rowId: "A", fills: [open("a1", 1, "2026-12-08", 38.35), open("a2", 12, "2026-12-17", 47.2)] },
+      { rowId: "B", fills: [open("b1", 2, "2026-12-08", 38.35)] },
+    ],
+    3,
+    "2026-12-15",
+  );
+  assert.ok(a.ok);
+  assert.deepEqual(a.allocations, [
+    { rowId: "A", contracts: 1, whole: false },
+    { rowId: "B", contracts: 2, whole: true },
+  ]);
+  assert.equal(a.usedLaterFills, false);
+});
+
+test("allocation: whole rows when the event covers them, error when it exceeds every row", async () => {
+  const { allocateEventAcrossRows } = await import("./position-split-plan.ts");
+  const rows = [
+    { rowId: "A", fills: [open("a1", 3, "2026-11-01")] },
+    { rowId: "B", fills: [open("b1", 6, "2026-11-02")] },
+  ];
+  const all = allocateEventAcrossRows(rows, 9, "2026-11-05");
+  assert.ok(all.ok);
+  assert.deepEqual(all.allocations, [
+    { rowId: "A", contracts: 3, whole: true },
+    { rowId: "B", contracts: 6, whole: true },
+  ]);
+  assert.equal(allocateEventAcrossRows(rows, 10, "2026-11-05").ok, false);
+  // Numeric strings (as some readers return them) still add up.
+  const s = allocateEventAcrossRows([{ rowId: "A", fills: [{ ...open("x", 6, "2026-11-01"), contracts: "6" as unknown as number }, { ...open("y", 6, "2026-11-01"), contracts: "6" as unknown as number }] }], 12, "2026-11-02");
+  assert.ok(s.ok);
+  assert.deepEqual(s.allocations, [{ rowId: "A", contracts: 12, whole: true }]);
+});

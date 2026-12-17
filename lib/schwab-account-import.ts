@@ -30,6 +30,7 @@ import { partitionByRecordedExternalId } from "@/lib/fill-dedup";
 import { autoExpirePosition, recordAssignment } from "@/lib/expire-positions";
 import { reduceStockLotForCallAssignment, createStockFromAssignment } from "@/lib/positions";
 import { splitPositionContracts } from "@/lib/position-split";
+import { allocateEventAcrossRows, type SplitFill } from "@/lib/position-split-plan";
 
 // Account -> broker mapping. Exactly two accounts exist under this
 // connection; a hardcoded table is the right size for that, not a
@@ -294,7 +295,10 @@ async function pollOneAccount(
     .select("id,activity_id,type,transaction_time,raw")
     .eq("broker", broker)
     .eq("processed", false)
-    .lte("transaction_time", windowEnd);
+    .lte("transaction_time", windowEnd)
+    // Oldest first: a later event can depend on an earlier one (a
+    // second partial assignment on the rows the first one split).
+    .order("transaction_time", { ascending: true });
   const unprocessed = (unprocessedRes.data ?? []) as Array<{
     id: string;
     activity_id: number;
@@ -435,19 +439,19 @@ async function pollOneAccount(
         day: "2-digit",
       }).format(new Date(txn.time));
 
-      // Remaining contracts per row (opened − closed fills), then take
-      // rows oldest-first until Schwab's quantity is covered.
       // recordAssignment / autoExpirePosition close a row's entire
-      // remainder, so when the last row needed holds MORE than the event
-      // covers (a partial early assignment: NOW $122P 11/13 was assigned
-      // 2 of 12 on 11-07, then 10 on 11-10), the event's share of that
-      // row is split into its own row first (lib/position-split.ts). A
-      // quantity larger than every row combined is still refused for
-      // manual review rather than over-applied.
+      // remainder, so the event is first spread across the open rows by
+      // contract age (lib/position-split-plan.ts allocateEventAcrossRows:
+      // the oldest contracts that existed on the event date go first,
+      // wherever they sit), and a row the event only partly covers has
+      // its share split into its own row (lib/position-split.ts). Partial
+      // early assignments are routine on deep-ITM puts: NOW $122P 11/13
+      // was assigned 2 of 12 on 11-07, then 10 on 11-10. A quantity larger
+      // than every row combined is still refused for manual review.
       const eventContracts = Math.abs(leg.amount ?? 0);
       const fillsRes = await sb
         .from("fills")
-        .select("position_id,fill_type,contracts")
+        .select("id,position_id,fill_type,contracts,premium,fill_date,fill_time")
         .in("position_id", candidates.map((c) => c.id))
         .eq("user_id", adminUserId);
       if (fillsRes.error) {
@@ -455,43 +459,52 @@ async function pollOneAccount(
         errors.push(`activity ${txn.activityId}: fills read failed: ${fillsRes.error.message}`);
         continue;
       }
-      const remainingById = new Map<string, number>();
-      for (const f of (fillsRes.data ?? []) as Array<{ position_id: string; fill_type: string; contracts: number }>) {
-        const sign = f.fill_type === "open" ? 1 : f.fill_type === "close" ? -1 : 0;
-        remainingById.set(f.position_id, (remainingById.get(f.position_id) ?? 0) + sign * Number(f.contracts));
+      const fillsByRow = new Map<string, SplitFill[]>();
+      for (const f of (fillsRes.data ?? []) as Array<SplitFill & { position_id: string }>) {
+        fillsByRow.set(f.position_id, [...(fillsByRow.get(f.position_id) ?? []), f]);
       }
-      const totalOpen = candidates.reduce((s, c) => s + Math.max(0, remainingById.get(c.id) ?? 0), 0);
-      if (eventContracts > 0 && totalOpen < eventContracts) {
-        const detail = `${symbol} $${strike}${optionType === "call" ? "C" : "P"} ${expiry}: Schwab reports ${eventContracts} contract(s), open rows hold only ${totalOpen} — review manually`;
-        await markProcessed(sb, row.id, "error_quantity_mismatch", detail);
-        errors.push(`activity ${txn.activityId}: ${detail}`);
-        continue;
-      }
+      const remainingOf = (id: string) =>
+        (fillsByRow.get(id) ?? []).reduce((s, f) => s + (f.fill_type === "open" ? 1 : -1) * Number(f.contracts), 0);
       const targets: Array<{ id: string; avg_premium_sold: number | null; remaining: number }> = [];
-      let covered = 0;
-      let splitError: string | null = null;
-      for (const c of candidates) {
-        if (eventContracts > 0 && covered >= eventContracts) break;
-        const remaining = Math.max(0, remainingById.get(c.id) ?? 0);
-        if (remaining === 0) continue;
-        const need = eventContracts - covered;
-        if (eventContracts > 0 && remaining > need) {
-          const split = await splitPositionContracts(sb, adminUserId, c.id, need, eventDateEt);
+      if (eventContracts === 0) {
+        // No quantity on the event: apply to every open row, as before.
+        for (const c of candidates) {
+          const remaining = Math.max(0, remainingOf(c.id));
+          if (remaining > 0) targets.push({ ...c, remaining });
+        }
+      } else {
+        const alloc = allocateEventAcrossRows(
+          candidates.map((c) => ({ rowId: c.id, fills: fillsByRow.get(c.id) ?? [] })),
+          eventContracts,
+          eventDateEt,
+        );
+        if (!alloc.ok) {
+          const detail = `${symbol} $${strike}${optionType === "call" ? "C" : "P"} ${expiry}: Schwab reports ${eventContracts} contract(s) — ${alloc.error}; review manually`;
+          await markProcessed(sb, row.id, "error_quantity_mismatch", detail);
+          errors.push(`activity ${txn.activityId}: ${detail}`);
+          continue;
+        }
+        let splitError: string | null = null;
+        for (const a of alloc.allocations) {
+          const c = candidates.find((x) => x.id === a.rowId)!;
+          if (a.whole) {
+            targets.push({ ...c, remaining: a.contracts });
+            continue;
+          }
+          const split = await splitPositionContracts(sb, adminUserId, a.rowId, a.contracts, eventDateEt);
           if (!split.ok) {
-            splitError = `${symbol} $${strike}${optionType === "call" ? "C" : "P"} ${expiry}: couldn't split ${need} of ${remaining} contract(s) off ${c.id}: ${split.reason}`;
+            splitError = `${symbol} $${strike}${optionType === "call" ? "C" : "P"} ${expiry}: couldn't split ${a.contracts} contract(s) off ${a.rowId}: ${split.reason}`;
             break;
           }
-          targets.push({ id: split.newPositionId, avg_premium_sold: split.newAvgPremium, remaining: need });
-          covered += need;
-          break;
+          targets.push({ id: split.newPositionId, avg_premium_sold: split.newAvgPremium, remaining: a.contracts });
         }
-        targets.push({ ...c, remaining });
-        covered += remaining;
-      }
-      if (splitError) {
-        await markProcessed(sb, row.id, "error_split_failed", splitError);
-        errors.push(`activity ${txn.activityId}: ${splitError}`);
-        continue;
+        if (splitError) {
+          // Rows split before the failure stay split (two open rows with
+          // the same total) — harmless; the event is left for review.
+          await markProcessed(sb, row.id, "error_split_failed", splitError);
+          errors.push(`activity ${txn.activityId}: ${splitError}`);
+          continue;
+        }
       }
       const targetIds = targets.map((t) => t.id).join(", ");
 
