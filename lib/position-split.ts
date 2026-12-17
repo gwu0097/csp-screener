@@ -50,18 +50,30 @@ export async function splitPositionContracts(
   const keptFills: Fill[] = (fills as unknown as Array<Fill & { id: string }>).flatMap((f) => {
     const m = plan.moves.find((x) => x.fillId === f.id);
     if (!m) return [f];
-    return m.whole ? [] : [{ ...f, contracts: f.contracts - m.contracts }];
+    return m.whole ? [] : [{ ...f, contracts: Number(f.contracts) - m.contracts }];
   });
   const newAvg = avgPremiumSold(movedFills);
-  const keptOpened = keptFills.filter((f) => f.fill_type === "open").reduce((s, f) => s + f.contracts, 0);
+  const keptOpened = keptFills.filter((f) => f.fill_type === "open").reduce((s, f) => s + Number(f.contracts), 0);
 
-  const undo: Array<() => PromiseLike<unknown>> = [];
+  // Each undo step reports its own error (the wrapper returns {error},
+  // it doesn't throw). Steps run newest-first and STOP at the first
+  // failure: the oldest step deletes the new row, which cascades its
+  // fills, so running it after a failed fill restore would destroy that
+  // fill. A stopped rollback leaves both rows for manual repair and says so.
+  let newId = "";
+  const undo: Array<() => PromiseLike<{ error: { message: string } | null }>> = [];
   const rollback = async (reason: string): Promise<SplitResult> => {
     for (const u of undo.reverse()) {
+      let err: string | null;
       try {
-        await u();
+        err = (await u()).error?.message ?? null;
       } catch (e) {
-        console.error(`[position-split] rollback step failed for ${positionId}: ${e instanceof Error ? e.message : e}`);
+        err = e instanceof Error ? e.message : String(e);
+      }
+      if (err) {
+        const detail = `${reason}; ROLLBACK INCOMPLETE (${err}) — rows ${positionId} and ${newId} need manual repair`;
+        console.error(`[position-split] ${detail}`);
+        return { ok: false, reason: detail };
       }
     }
     return { ok: false, reason };
@@ -79,7 +91,7 @@ export async function splitPositionContracts(
     })
     .select("id")
     .single();
-  const newId = (ins.data as { id: string } | null)?.id;
+  newId = (ins.data as { id: string } | null)?.id ?? "";
   if (ins.error || !newId) return { ok: false, reason: `new row insert failed: ${ins.error?.message ?? "no id"}` };
   // Deleting the new row cascades its fills (fills_position_id_fkey).
   undo.push(() => sb.from("positions").delete().eq("id", newId).eq("user_id", userId));
