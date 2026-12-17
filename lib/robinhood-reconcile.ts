@@ -25,9 +25,16 @@
 //                               evidence: a GTC close placed before the
 //                               courier's order window fills with no order
 //                               in the payload and looks exactly the same.
-// Share evidence (shareEvidence): Robinhood shares of the symbol beyond the
-// app's open lots, plus shares pending from option events, plus sales in
-// this payload the app hasn't recorded, must cover 100 × the contracts.
+// Share evidence (shareEvidence) must cover 100 × the contracts, and it
+// must be a CHANGE, never a level: the user holds long-term shares in
+// symbols they also write puts on (2026-12-17: ELF 300, SHOP 440, RKT 1400,
+// LYFT 600 at Robinhood with no app lot), so "shares beyond the app's
+// lots" would confirm a dropped close as an assignment. Counted:
+//   (a) shares_pending_from_options_events for the symbol;
+//   (b) the increase in the symbol's share count since the previous clean
+//       run's stored snapshot (none stored → nothing counted);
+//   (c) sales the app hasn't recorded, executed after the last clean run
+//       whose snapshot still held this put.
 // Calls are never touched (covered calls live in another bucket and an
 // early call assignment moves shares the other way). A contract with a
 // fill this run couldn't import, or a working order, is skipped: its
@@ -141,14 +148,59 @@ export type Decision =
   | { action: "assign"; date: string; price: number; early: boolean }
   | { action: "none"; level: "warn" | "info"; reason: string };
 
+/** What a clean run stores of the broker's state, for the next run's
+ * share evidence: every equity quantity, and every open short put. */
+export type BrokerSnapshot = { equity: Record<string, number>; shortPuts: string[] };
+
+export function buildBrokerSnapshot(
+  equity: Array<{ symbol: string; quantity: number }>,
+  options: BrokerShortPosition[],
+): BrokerSnapshot {
+  return {
+    equity: Object.fromEntries(equity.map((e) => [e.symbol, e.quantity])),
+    shortPuts: options.filter((o) => o.side === "short" && o.optionType === "put" && o.quantity > 0).map(contractKey).sort(),
+  };
+}
+
+export type SnapshotRun = { finishedAt: string; snapshot: BrokerSnapshot };
+
+/** Well-formed snapshot or null (a column holding something else). */
+export function parseBrokerSnapshot(v: unknown): BrokerSnapshot | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (!o.equity || typeof o.equity !== "object" || !Array.isArray(o.shortPuts)) return null;
+  const equity: Record<string, number> = {};
+  for (const [k, q] of Object.entries(o.equity as Record<string, unknown>)) {
+    if (typeof q !== "number" || !Number.isFinite(q)) return null;
+    equity[k] = q;
+  }
+  if (!o.shortPuts.every((k) => typeof k === "string")) return null;
+  return { equity, shortPuts: o.shortPuts as string[] };
+}
+
 /**
- * Shares of a symbol that arrived without the app knowing: what Robinhood
- * holds (plus shares pending from option events) beyond the app's open
- * robinhood lots, plus sales in this payload the app hasn't recorded
- * (shares that arrived and were already sold). Never negative.
+ * Shares that provably arrived for this drop — see the header's (a)(b)(c).
+ * `history` is clean runs with a stored snapshot, any order; the newest is
+ * the "previous" one for (b). `sells` are this payload's sales of the
+ * symbol the app hasn't recorded.
  */
-export function shareEvidence(e: { brokerShares: number; pendingFromOptions: number; unrecordedSellShares: number; appLotShares: number }): number {
-  return Math.max(0, e.brokerShares + e.pendingFromOptions + e.unrecordedSellShares - e.appLotShares);
+export function shareEvidence(args: {
+  key: string;
+  symbol: string;
+  pendingFromOptions: number;
+  currentShares: number;
+  history: SnapshotRun[];
+  sells: Array<{ shares: number; timestamp: string }>;
+}): { pending: number; increase: number; soldAfter: number; total: number } {
+  const byTime = [...args.history].sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt));
+  const pending = Math.max(0, args.pendingFromOptions);
+  const prev = byTime[0];
+  const increase = prev ? Math.max(0, args.currentShares - (prev.snapshot.equity[args.symbol] ?? 0)) : 0;
+  const lastHeld = byTime.find((r) => r.snapshot.shortPuts.includes(args.key));
+  const soldAfter = lastHeld
+    ? args.sells.filter((x) => Date.parse(x.timestamp) > Date.parse(lastHeld.finishedAt)).reduce((s, x) => s + x.shares, 0)
+    : 0;
+  return { pending, increase, soldAfter, total: pending + increase + soldAfter };
 }
 
 /**
@@ -165,7 +217,7 @@ export function decideDrop(d: Drop, expiryClose: number | null, todayEt: string,
     reason:
       sharesSeen === null
         ? `${what}, but no Robinhood share data this run to confirm it — record it by hand if it was assigned`
-        : `${what}, but only ${sharesSeen} unaccounted ${d.symbol} share(s) at Robinhood vs ${needShares} an assignment would deliver — closed elsewhere? record it by hand`,
+        : `${what}, but only ${sharesSeen} ${d.symbol} share(s) seen arriving (pending, increase since the last snapshot, or sold since) vs ${needShares} an assignment would deliver — closed elsewhere? record it by hand`,
   });
   if (d.expiry === todayEt) {
     return { action: "none", level: "info", reason: "expires today — decided from the close on the next run" };

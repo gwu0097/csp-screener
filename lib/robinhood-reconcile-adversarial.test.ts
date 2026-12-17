@@ -254,7 +254,7 @@ test("DEFECT (fixed): a GTC buy-to-close created >7 days before it fills is read
   // A closed position must not be recorded as assigned: no shares arrived.
   assert.notEqual(decideDrop(drops[0], null, "2026-12-17").action, "assign");
   assert.notEqual(decideDrop(drops[0], null, "2026-12-17", 0).action, "assign");
-  // Shares the user already held aren't evidence: shareEvidence nets app lots off.
+  // Evidence is a change, not a level (fix round 2): 599 seen-arriving shares still fall short.
   assert.notEqual(decideDrop(drops[0], null, "2026-12-17", 599).action, "assign");
 });
 

@@ -36,6 +36,7 @@ import { createServerClient } from "@/lib/supabase";
 import { runBulkCreate, type TradeInput } from "@/lib/bulk-create-trades";
 import { splitCourierEnvelope } from "@/lib/robinhood-courier-payload";
 import { reconcileRobinhoodPositions } from "@/lib/robinhood-reconcile-apply";
+import { buildBrokerSnapshot } from "@/lib/robinhood-reconcile";
 import { importRobinhoodEquity, isEquityRow } from "@/lib/robinhood-equity-import";
 
 // v1 targets exactly one account — the individual margin options
@@ -544,10 +545,24 @@ export async function ingestAndProcessRobinhoodOrders(
   // start) already exists for this run — close it out in place rather
   // than inserting a second row, or the Positions page's "running
   // since..." state would never clear.
+  let runId: string | null = opts?.runRowId ?? null;
   if (opts?.runRowId) {
     await sb.from("robinhood_account_poll_runs").update(runRow).eq("id", opts.runRowId);
   } else {
-    await sb.from("robinhood_account_poll_runs").insert(runRow);
+    const ins = await sb.from("robinhood_account_poll_runs").insert(runRow).select("id").maybeSingle();
+    runId = (ins.data as { id: string } | null)?.id ?? null;
+  }
+
+  // The broker snapshot the NEXT run's share evidence compares against
+  // (lib/robinhood-reconcile.ts shareEvidence (b)/(c)). Only from a clean
+  // run (lookback_since stamped) with both position lists valid. Its own
+  // write, so a missing broker_snapshot column (migration
+  // 2026-12-17-robinhood-poll-runs-broker-snapshot.sql not applied yet)
+  // can't break the run row above; until then evidence is pending shares only.
+  if (runId && runRow.lookback_since && envelope.positions?.ok && envelope.equityPositions?.ok) {
+    const snap = buildBrokerSnapshot(envelope.equityPositions.rows, envelope.positions.rows);
+    const u = await sb.from("robinhood_account_poll_runs").update({ broker_snapshot: snap }).eq("id", runId);
+    if (u.error) console.warn(`[robinhood-account-import] broker_snapshot not stored: ${u.error.message}`);
   }
 
   return report;

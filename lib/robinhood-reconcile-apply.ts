@@ -7,9 +7,11 @@
 // lib/robinhood-account-import.ts AFTER the run's option fills are
 // imported (a close this run just recorded must not read as a drop) and
 // BEFORE its equity sells (a same-day share sale needs the lot this
-// creates). Assignments additionally need the shares to show up at
-// Robinhood (lib/robinhood-reconcile.ts shareEvidence), read from the
-// courier's equity_positions / equity_orders sections.
+// creates). Assignments additionally need shares seen ARRIVING
+// (lib/robinhood-reconcile.ts shareEvidence): pending from option events,
+// an increase since the previous clean run's stored broker snapshot
+// (robinhood_account_poll_runs.broker_snapshot), or sales after the last
+// snapshot that still held the put.
 import { createServerClient } from "@/lib/supabase";
 import { autoExpirePosition, fetchExpiryClose, recordAssignment, todayEasternIso } from "@/lib/expire-positions";
 import { createStockFromAssignment } from "@/lib/positions";
@@ -25,14 +27,16 @@ import {
   contractCovered,
   implausibleEmptySnapshot,
   shareEvidence,
+  parseBrokerSnapshot,
   type OrderWindow,
+  type SnapshotRun,
   type AppShortLeg,
   type BrokerShortPosition,
   type Decision,
   type Drop,
 } from "@/lib/robinhood-reconcile";
 import type { BrokerEquityPosition, EquityExecution } from "@/lib/robinhood-courier-payload";
-import { aggregateOrders, equityExternalId, etDate, unrecordedSellShares, type EquitySellRow } from "@/lib/robinhood-equity";
+import { aggregateOrders, equityExternalId, etDate, unrecordedSells, type EquitySellRow } from "@/lib/robinhood-equity";
 import { loadEquityLots } from "@/lib/robinhood-equity-import";
 
 type Sb = ReturnType<typeof createServerClient>;
@@ -222,13 +226,14 @@ export async function reconcileRobinhoodPositions(
   const { drops, notes } = findDrops(legs, broker, blocked);
   for (const n of notes) if (n.level === "warn") report.warnings.push(n.message);
 
-  // Share evidence per symbol (null = no equity data: nothing can be
-  // assigned this run). Deducted as assignments claim it.
-  const evidence = new Map<string, number>();
+  // Share evidence (null = no equity data: nothing can be assigned this
+  // run). Per drop; an assignment claims its shares so a later drop of the
+  // same symbol can't count them again (see the decide loop).
+  const evidenceFor = new Map<string, number>();
   let evidenceAvailable = false;
   if (opts.equity && drops.length > 0) {
     const symbols = Array.from(new Set(drops.map((d) => d.symbol)));
-    const sells: EquitySellRow[] = opts.equity.executions
+    const sellRows: EquitySellRow[] = opts.equity.executions
       .filter((x) => x.side === "sell" && symbols.includes(x.symbol))
       .map((x) => ({
         side: "sell",
@@ -238,22 +243,44 @@ export async function reconcileRobinhoodPositions(
         price: x.price,
         date: etDate(x.timestamp),
         orderId: x.orderId,
+        timestamp: x.timestamp,
       }));
     try {
-      const lots = await loadEquityLots(sb, adminUserId, symbols, sells.map((x) => x.externalId), todayEt);
+      const lots = await loadEquityLots(sb, adminUserId, symbols, sellRows.map((x) => x.externalId), todayEt);
       const orderTotals = aggregateOrders(opts.equity.executions.map((x) => ({ orderId: x.orderId, shares: x.quantity, price: x.price })));
-      const unrecorded = unrecordedSellShares(sells, lots.recordedExternalIds, lots.existingSales, orderTotals);
-      for (const sym of symbols) {
-        const bp = opts.equity.positions.find((p) => p.symbol === sym);
-        evidence.set(
-          sym,
-          shareEvidence({
-            brokerShares: bp?.quantity ?? 0,
-            pendingFromOptions: bp?.pendingFromOptions ?? 0,
-            unrecordedSellShares: unrecorded.get(sym) ?? 0,
-            appLotShares: Math.max(0, lots.openLotShares.get(sym) ?? 0),
-          }),
-        );
+      const sells = unrecordedSells(sellRows, lots.recordedExternalIds, lots.existingSales, orderTotals);
+      // Snapshots of earlier clean runs, back to when the oldest dropped
+      // contract opened. An unreadable column (not migrated yet) leaves
+      // only (a) pending shares as evidence.
+      const histRes = await sb
+        .from("robinhood_account_poll_runs")
+        .select("id,run_finished_at,broker_snapshot")
+        .eq("broker", "robinhood")
+        .gte("lookback_since", "2000-01-01T00:00:00Z")
+        .gte("run_finished_at", earliestOpen)
+        .order("run_finished_at", { ascending: false })
+        .limit(400);
+      let history: SnapshotRun[] = [];
+      if (histRes.error) {
+        report.warnings.push(`reconcile: no stored broker snapshots (${histRes.error.message}) — only pending shares count as evidence`);
+      } else {
+        history = ((histRes.data ?? []) as Array<{ id: string; run_finished_at: string; broker_snapshot: unknown }>)
+          .filter((r) => r.id !== opts.runRowId)
+          .map((r) => ({ finishedAt: r.run_finished_at, snapshot: parseBrokerSnapshot(r.broker_snapshot) }))
+          .filter((r): r is SnapshotRun => r.snapshot !== null);
+      }
+      for (const d of drops) {
+        const bp = opts.equity.positions.find((x) => x.symbol === d.symbol);
+        const ev = shareEvidence({
+          key: d.key,
+          symbol: d.symbol,
+          pendingFromOptions: bp?.pendingFromOptions ?? 0,
+          currentShares: bp?.quantity ?? 0,
+          history,
+          sells: sells.filter((x) => x.symbol === d.symbol).map((x) => ({ shares: x.shares, timestamp: x.timestamp ?? "" })),
+        });
+        evidenceFor.set(d.key, ev.total);
+        logAction({ action: "evidence", key: d.key, ...ev });
       }
       evidenceAvailable = true;
     } catch (e) {
@@ -262,6 +289,7 @@ export async function reconcileRobinhoodPositions(
   }
 
   const decided: Array<{ drop: Drop; decision: Decision }> = [];
+  const claimed = new Map<string, number>();
   for (const drop of drops) {
     let close: number | null = null;
     if (needsExpiryClose(drop, todayEt)) {
@@ -271,9 +299,9 @@ export async function reconcileRobinhoodPositions(
         console.warn(`[robinhood-reconcile] expiry close ${drop.symbol} ${drop.expiry} failed: ${e instanceof Error ? e.message : e}`);
       }
     }
-    const seen = evidenceAvailable ? (evidence.get(drop.symbol) ?? 0) : null;
+    const seen = evidenceAvailable ? Math.max(0, (evidenceFor.get(drop.key) ?? 0) - (claimed.get(drop.symbol) ?? 0)) : null;
     const decision = decideDrop(drop, close, todayEt, seen);
-    if (decision.action === "assign" && seen !== null) evidence.set(drop.symbol, seen - drop.contracts * 100);
+    if (decision.action === "assign") claimed.set(drop.symbol, (claimed.get(drop.symbol) ?? 0) + drop.contracts * 100);
     if (decision.action === "none") {
       if (decision.level === "warn") report.warnings.push(`${drop.key}: app ${drop.appRemaining} vs Robinhood ${drop.brokerQuantity} — ${decision.reason}`);
       logAction({ action: "none", key: drop.key, contracts: drop.contracts, sharesSeen: seen, reason: decision.reason });

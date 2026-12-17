@@ -112,6 +112,8 @@ test("equity_positions: valid rows (fractional and decimal strings) parse; defec
   assert.equal(validateEquityPositions({ count: 2, rows: [["NOW", 600, 0], ["NOW", 1, 0]] }).ok, false);
   assert.equal(validateEquityPositions({ count: 1, rows: [["NOW", -1, 0]] }).ok, false);
   assert.equal(validateEquityPositions({ count: 1, rows: [["NOW", 600]] }).ok, false);
+  // A missing shares_pending_from_options_events comes through as null and rejects the list.
+  assert.equal(validateEquityPositions({ count: 1, rows: [["NOW", 600, null]] }).ok, false);
   const env = splitCourierEnvelope({ orders: [], orders_count: 0, equity_positions: { count: 0, rows: [] } });
   assert.equal(env.equityPositions?.ok, true);
 });

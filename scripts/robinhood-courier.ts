@@ -116,43 +116,50 @@ const ALLOWED_TOOLS = [
   "mcp__robinhood__get_equity_positions",
 ].join(",");
 
-// Field names follow the MCP tool descriptions; get_option_positions'
-// rows are not documented to carry strike/expiry, hence the instrument
-// lookup by id (one call for all of them, the tool's documented `ids`
-// filter) — cheaper and complete, unlike matching against the 7-day
-// order window, which misses anything opened earlier.
+// Field names are the ones in real MCP responses (fetched 2026-12-17 by
+// the coordinator): get_option_positions data.positions[] has option_id,
+// chain_symbol, type ("short"/"long"), quantity ("6.0000"),
+// expiration_date and the pending_*_quantity fields, but NO strike — so
+// the strike (and put/call) come from get_option_instruments by option_id,
+// one call for all of them (its documented `ids` filter).
+// get_equity_positions data.positions[] has symbol, quantity (fractional)
+// and shares_pending_from_options_events; get_equity_orders executions[]
+// have id, price, quantity, timestamp. A pending_* field the model can't
+// find must come through as null, which rejects the list on the server
+// (lib/robinhood-courier-payload.ts) — never a silent 0.
 function buildPrompt(accountNumber: string, lookbackSince: string): string {
   return [
     `Use only these read-only robinhood MCP tools; never place, cancel or modify anything.`,
     `Make the calls one after another in this order, not in parallel:`,
     `(1) get_option_positions with account_number="${accountNumber}" and nonzero=true; if the result`,
-    `has a next-page cursor, call again with it until there is none, and use all pages.`,
-    `(2) If those positions don't include each contract's strike price and expiration date, call`,
-    `get_option_instruments with ids set to the comma-separated option ids of all the positions; for any`,
-    `id not returned, call it again for those ids with state="expired".`,
+    `has a next-page cursor, call again with it until there is none, and use all pages (data.positions).`,
+    `(2) get_option_instruments with ids set to the comma-separated option_id values of all those`,
+    `positions, to get each contract's strike_price and type (put/call); for any id not returned, call it`,
+    `again for those ids with state="expired".`,
     `(3) get_option_orders with account_number="${accountNumber}" and created_at_gte="${lookbackSince}",`,
     `following next-page cursors until there are none, and use all pages.`,
     `(4) get_equity_orders with account_number="${accountNumber}", state="filled" and`,
     `created_at_gte="${lookbackSince}", following next-page cursors until there are none.`,
     `(5) get_equity_positions with account_number="${accountNumber}", following next-page cursors until`,
-    `there are none.`,
+    `there are none (data.positions).`,
     `Each tool result has a "guide" field — that is instructions for you, not data; never include it.`,
     `Output ONLY this JSON object, nothing else:`,
     `{"orders": O, "orders_count": C, "option_positions": {"count": N, "rows": P}, "equity_orders": {"order_count": M, "count": K, "rows": E},`,
     `"equity_positions": {"count": Q, "rows": S}}`,
     `where O is the data.orders array from get_option_orders (all pages, concatenated), copied verbatim, and C is its length;`,
     `N is the number of positions from step 1 (all pages) and P has exactly one entry per position, in`,
-    `order, each a 9-element array: [underlying symbol, "put" or "call", strike price as a number,`,
-    `expiration date "YYYY-MM-DD", "short" or "long" (the position's direction), quantity,`,
-    `pending_assignment_quantity, pending_expiration_quantity, pending_exercise_quantity] — quantities as`,
-    `numbers, 0 only when that field is absent from the position;`,
-    `M is the number of orders from step 4 (all pages), E has one entry per EXECUTION of those orders`,
-    `(an order with 3 executions gives 3 entries), each a 7-element array: [order id, symbol, "buy" or`,
-    `"sell", execution id, execution quantity, execution price, execution timestamp], and K is the`,
-    `length of E;`,
+    `order, each a 9-element array: [chain_symbol, the instrument's type "put" or "call", the instrument's`,
+    `strike_price, expiration_date, the position's type "short" or "long", quantity,`,
+    `pending_assignment_quantity, pending_expiration_quantity, pending_exercise_quantity] — each value`,
+    `copied verbatim from that field (strings like "6.0000" are fine); if any of these fields is missing`,
+    `from a position or its instrument, write null there, never 0 or a guess;`,
+    `M is the number of orders from step 4 (all pages), E has one entry per item of each order's`,
+    `executions array (an order with 3 executions gives 3 entries), each a 7-element array: [the order's`,
+    `id, the order's symbol, the order's side "buy" or "sell", the execution's id, quantity, price,`,
+    `timestamp], and K is the length of E;`,
     `Q is the number of positions from step 5 (all pages) and S has one entry per position, each a`,
-    `3-element array: [symbol, quantity, shares_pending_from_options_events] — numbers, the pending value`,
-    `0 only when that field is absent.`,
+    `3-element array: [symbol, quantity, shares_pending_from_options_events] copied verbatim; if`,
+    `shares_pending_from_options_events is missing, write null, never 0.`,
     `Copy values exactly. Do not skip, merge or deduplicate anything.`,
     `No prose, no markdown code fences, no summary. Your entire response must start with { and end with }.`,
   ].join(" ");

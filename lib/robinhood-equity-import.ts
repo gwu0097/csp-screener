@@ -43,8 +43,6 @@ export function isEquityRow(r: { execution_id: string; option_type: string | nul
 export type EquityLots = {
   /** Symbols with an open robinhood stock_long lot. */
   openLotSymbols: Set<string>;
-  /** Shares still open per symbol across those lots (open − close fills). */
-  openLotShares: Map<string, number>;
   /** Symbols with any robinhood row (option or stock, any status). */
   trackedSymbols: Set<string>;
   recordedExternalIds: Set<string>;
@@ -70,7 +68,6 @@ export async function loadEquityLots(
 ): Promise<EquityLots> {
   const out: EquityLots = {
     openLotSymbols: new Set(),
-    openLotShares: new Map(),
     trackedSymbols: new Set(),
     recordedExternalIds: new Set(),
     existingSales: [],
@@ -105,13 +102,6 @@ export async function loadEquityLots(
   const fills = (fillsRes.data ?? []) as Array<{ position_id: string; fill_type: string; contracts: number; premium: number; fill_date: string; external_id: string | null }>;
   if (fills.length >= 1000) throw new Error("lot fills read may be cut off (1000+ rows)");
   out.existingSales = buildExistingSales(lots, fills, since);
-  const openIds = new Map(lots.filter((l) => l.status === "open").map((l) => [l.id, l.symbol]));
-  for (const f of fills) {
-    const sym = openIds.get(f.position_id);
-    if (!sym) continue;
-    const sign = f.fill_type === "open" ? 1 : f.fill_type === "close" ? -1 : 0;
-    out.openLotShares.set(sym, (out.openLotShares.get(sym) ?? 0) + sign * Number(f.contracts));
-  }
   return out;
 }
 

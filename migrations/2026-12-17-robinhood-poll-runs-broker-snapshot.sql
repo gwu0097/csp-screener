@@ -1,0 +1,11 @@
+-- NOT APPLIED. Needs the owner's OK before it runs.
+--
+-- The broker state a clean Robinhood courier run saw, so the next run can
+-- tell shares that ARRIVED (an assignment) from shares the user already
+-- held (lib/robinhood-reconcile.ts shareEvidence (b)/(c)). Shape:
+--   {"equity": {"ELF": 300, "NOW": 600, ...}, "shortPuts": ["NOW|125|2027-02-19|put", ...]}
+-- Written only on runs with lookback_since stamped (orders complete) and
+-- both position lists valid (lib/robinhood-account-import.ts).
+-- Additive and nullable: until it exists, the importer's separate write
+-- fails harmlessly and reconcile counts only pending-from-options shares.
+alter table robinhood_account_poll_runs add column if not exists broker_snapshot jsonb;

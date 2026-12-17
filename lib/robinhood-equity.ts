@@ -42,6 +42,8 @@ export type EquitySellRow = {
   date: string;
   /** The Robinhood order this execution belongs to (see aggregateOrders). */
   orderId?: string;
+  /** Execution timestamp (ISO), for reconcile's sold-after-snapshot evidence. */
+  timestamp?: string;
 };
 
 export type OrderTotal = { shares: number; price: number };
@@ -97,9 +99,22 @@ export function matchesManualSale(row: EquitySellRow, existing: ExistingSale[], 
   );
 }
 
-/** Shares sold in this payload that the app hasn't recorded (no fill
- * with the id, no matching hand-entered sale) — shares that arrived and
- * left again before the app saw them. Feeds reconcile's share evidence. */
+/** Sales in this payload that the app hasn't recorded (no fill with the
+ * id, no matching hand-entered sale) — shares that may have arrived and
+ * left again before the app saw them. Feeds reconcile's share evidence,
+ * which also checks WHEN they sold. */
+export function unrecordedSells(
+  rows: EquitySellRow[],
+  recordedExternalIds: Set<string>,
+  existing: ExistingSale[],
+  orderTotals?: Map<string, OrderTotal>,
+): EquitySellRow[] {
+  return rows.filter(
+    (r) => r.side === "sell" && !recordedExternalIds.has(r.externalId) && !matchesManualSale(r, existing, orderTotals),
+  );
+}
+
+/** unrecordedSells, totalled per symbol. */
 export function unrecordedSellShares(
   rows: EquitySellRow[],
   recordedExternalIds: Set<string>,
@@ -107,11 +122,7 @@ export function unrecordedSellShares(
   orderTotals?: Map<string, OrderTotal>,
 ): Map<string, number> {
   const out = new Map<string, number>();
-  for (const r of rows) {
-    if (r.side !== "sell" || recordedExternalIds.has(r.externalId)) continue;
-    if (matchesManualSale(r, existing, orderTotals)) continue;
-    out.set(r.symbol, (out.get(r.symbol) ?? 0) + r.shares);
-  }
+  for (const r of unrecordedSells(rows, recordedExternalIds, existing, orderTotals)) out.set(r.symbol, (out.get(r.symbol) ?? 0) + r.shares);
   return out;
 }
 

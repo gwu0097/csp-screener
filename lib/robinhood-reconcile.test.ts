@@ -12,6 +12,8 @@ import {
   coveredSince,
   contractCovered,
   shareEvidence,
+  buildBrokerSnapshot,
+  parseBrokerSnapshot,
   type AppShortLeg,
   type BrokerShortPosition,
   type Drop,
@@ -193,14 +195,56 @@ test("coveredSince: union of complete order windows walked back from now; a gap 
   assert.equal(coveredSince([chained[0]], now), null);
 });
 
-test("shareEvidence: broker shares + pending + unrecorded sales beyond the app's lots, never negative", () => {
-  assert.equal(shareEvidence({ brokerShares: 1200, pendingFromOptions: 0, unrecordedSellShares: 0, appLotShares: 0 }), 1200);
-  // Assigned 1,200 and already sold 600 of them before the run.
-  assert.equal(shareEvidence({ brokerShares: 600, pendingFromOptions: 0, unrecordedSellShares: 600, appLotShares: 0 }), 1200);
-  // Shares the app already holds in a lot aren't new evidence.
-  assert.equal(shareEvidence({ brokerShares: 600, pendingFromOptions: 0, unrecordedSellShares: 0, appLotShares: 600 }), 0);
-  assert.equal(shareEvidence({ brokerShares: 0, pendingFromOptions: 1200, unrecordedSellShares: 0, appLotShares: 0 }), 1200);
-  assert.equal(shareEvidence({ brokerShares: 0, pendingFromOptions: 0, unrecordedSellShares: 0, appLotShares: 600 }), 0);
+const snap = (finishedAt: string, equity: Record<string, number>, shortPuts: string[]) => ({ finishedAt, snapshot: { equity, shortPuts } });
+const ELF_KEY = "ELF|60|2027-01-15|put";
+
+test("shareEvidence: ELF with 300 long-term shares, a dropped put and no change → 0 (a level is never evidence)", () => {
+  // 2026-12-17: Robinhood held ELF 300, SHOP 440, RKT 1400, LYFT 600 with no app lot.
+  const noSnapshot = shareEvidence({ key: ELF_KEY, symbol: "ELF", pendingFromOptions: 0, currentShares: 300, history: [], sells: [] });
+  assert.equal(noSnapshot.total, 0);
+  const unchanged = shareEvidence({
+    key: ELF_KEY, symbol: "ELF", pendingFromOptions: 0, currentShares: 300,
+    history: [snap("2026-12-17T14:00:00Z", { ELF: 300 }, [ELF_KEY])], sells: [],
+  });
+  assert.equal(unchanged.total, 0);
+  const { drops } = findDrops([leg("ELF", 60, "2027-01-15", 3)], [], none);
+  assert.equal(decideDrop(drops[0], null, TODAY, unchanged.total).action, "none");
+});
+
+test("shareEvidence (a): shares_pending_from_options_events count", () => {
+  assert.equal(shareEvidence({ key: ELF_KEY, symbol: "ELF", pendingFromOptions: 300, currentShares: 300, history: [], sells: [] }).total, 300);
+});
+
+test("shareEvidence (b): increase vs the newest stored snapshot only; a decrease is 0", () => {
+  const history = [snap("2026-12-16T14:00:00Z", { ELF: 0 }, []), snap("2026-12-17T14:00:00Z", { ELF: 300 }, [ELF_KEY])];
+  assert.equal(shareEvidence({ key: ELF_KEY, symbol: "ELF", pendingFromOptions: 0, currentShares: 600, history, sells: [] }).increase, 300);
+  assert.equal(shareEvidence({ key: ELF_KEY, symbol: "ELF", pendingFromOptions: 0, currentShares: 200, history, sells: [] }).increase, 0);
+  // Symbol absent from the snapshot = held 0 then.
+  assert.equal(shareEvidence({ key: ELF_KEY, symbol: "ELF", pendingFromOptions: 0, currentShares: 300, history: [snap("2026-12-17T14:00:00Z", {}, [ELF_KEY])], sells: [] }).increase, 300);
+});
+
+test("shareEvidence (c): unrecorded sales count only after the last snapshot that still held the put", () => {
+  const history = [snap("2026-12-15T14:00:00Z", { ELF: 300 }, [ELF_KEY]), snap("2026-12-16T14:00:00Z", { ELF: 300 }, [])];
+  const sells = [
+    { shares: 300, timestamp: "2026-12-15T15:00:00Z" }, // after the last snapshot holding the put
+    { shares: 100, timestamp: "2026-12-15T13:00:00Z" }, // before it: long-term shares, not evidence
+  ];
+  const ev = shareEvidence({ key: ELF_KEY, symbol: "ELF", pendingFromOptions: 0, currentShares: 300, history, sells });
+  assert.equal(ev.soldAfter, 300);
+  // No snapshot ever held the put → sales prove nothing.
+  assert.equal(shareEvidence({ key: ELF_KEY, symbol: "ELF", pendingFromOptions: 0, currentShares: 300, history: [history[1]], sells }).soldAfter, 0);
+});
+
+test("buildBrokerSnapshot / parseBrokerSnapshot round-trip; malformed → null", () => {
+  const s = buildBrokerSnapshot(
+    [{ symbol: "ELF", quantity: 300 }, { symbol: "SGOV", quantity: 12.5 }],
+    [pos("NOW", 125, "2027-02-19", 6), pos("NOW", 1, "2027-02-19", 0), pos("NVDA", 180, "2027-01-15", 3, { side: "long" })],
+  );
+  assert.deepEqual(s, { equity: { ELF: 300, SGOV: 12.5 }, shortPuts: ["NOW|125|2027-02-19|put"] });
+  assert.deepEqual(parseBrokerSnapshot(JSON.parse(JSON.stringify(s))), s);
+  assert.equal(parseBrokerSnapshot(null), null);
+  assert.equal(parseBrokerSnapshot({ equity: { ELF: "300" }, shortPuts: [] }), null);
+  assert.equal(parseBrokerSnapshot({ equity: {} }), null);
 });
 
 test("capActions: budget is contracts — a drop bigger than what's left is cut, the rest deferred", () => {
