@@ -27,7 +27,6 @@ type Rows = Map<string, SplitFill[]>;
 const remainingOf = (fills: SplitFill[]) =>
   fills.reduce((s, f) => s + (f.fill_type === "open" ? 1 : -1) * Number(f.contracts), 0);
 
-let splitSeq = 0;
 /** Mirrors the importer: allocate, then whole rows close, partial rows split
  * via planPositionSplit (same moves splitPositionContracts applies). Returns
  * the closed contracts per (fill id → contracts) and mutates `rows`. */
@@ -67,7 +66,6 @@ function applyEvent(rows: Rows, contracts: number, eventDate: string): Map<strin
     }
     assert.equal(remainingOf(kept), remainingOf(fills) - a.contracts);
     rows.set(a.rowId, kept);
-    splitSeq++;
   }
   return taken;
 }
